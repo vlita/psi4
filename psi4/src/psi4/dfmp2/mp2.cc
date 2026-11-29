@@ -1229,19 +1229,16 @@ void RDFMP2::form_energy_cuest() {
     cublasMath_t default_mode;
     cublasEmulationStrategy_t default_strategy;
     cudaEmulationMantissaControl_t default_mantissa_control;
-    int default_mantissa_bits;
 
     CHECK_CUBLAS(cublasGetMathMode(cublas_handle, &default_mode));
     CHECK_CUBLAS(cublasGetEmulationStrategy(cublas_handle, &default_strategy));
     CHECK_CUBLAS(cublasGetFixedPointEmulationMantissaControl(cublas_handle, &default_mantissa_control));
-    CHECK_CUBLAS(cublasGetFixedPointEmulationMaxMantissaBitCount(cublas_handle, &default_mantissa_bits));
 
     if (options_.get_str("CUBLAS_MIXED_PRECISION") == "ENABLED") {
 
         CHECK_CUBLAS(cublasSetMathMode(cublas_handle, CUBLAS_FP64_EMULATED_FIXEDPOINT_MATH));
         CHECK_CUBLAS(cublasSetEmulationStrategy(cublas_handle, CUBLAS_EMULATION_STRATEGY_EAGER));
-        CHECK_CUBLAS(cublasSetFixedPointEmulationMantissaControl(cublas_handle, CUDA_EMULATION_MANTISSA_CONTROL_FIXED));
-        CHECK_CUBLAS(cublasSetFixedPointEmulationMaxMantissaBitCount(cublas_handle, options_.get_int("CUBLAS_MANTISSA_COUNT")));
+        CHECK_CUBLAS(cublasSetFixedPointEmulationMantissaControl(cublas_handle, CUDA_EMULATION_MANTISSA_CONTROL_DYNAMIC));
 
         outfile->Printf("    free GPU memory:       %8.3f GiB\n", free / (1024.0 * 1024.0 * 1024.0));
         outfile->Printf("    fixed-point emulation workspace:       %8.3f GiB temporary\n", ws_size_bytes / (1024.0 * 1024.0 * 1024.0));
@@ -1282,7 +1279,6 @@ void RDFMP2::form_energy_cuest() {
     	
         // cuEST shares this handle and requires that cuBLAS emulation parameters should be reset prior to calling cuEST
         CHECK_CUBLAS(cublasSetStream(cublas_handle, stream_handle));
-        CHECK_CUBLAS(cublasSetFixedPointEmulationMaxMantissaBitCount(cublas_handle, default_mantissa_bits));
         CHECK_CUBLAS(cublasSetFixedPointEmulationMantissaControl(cublas_handle, default_mantissa_control));
         CHECK_CUBLAS(cublasSetEmulationStrategy(cublas_handle, default_strategy));
         CHECK_CUBLAS(cublasSetMathMode(cublas_handle, default_mode));
