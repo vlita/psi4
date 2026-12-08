@@ -32,6 +32,9 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>   // DEBUG (do not commit): transform timing
+#include <cstdlib>  // DEBUG (do not commit): getenv/atof for the ballast hook
+
 #include "psi4/libfock/cuESTCommon.h"
 #include "psi4/libfock/cuESTMemory.h"
 #include "psi4/libmints/basisset.h"
@@ -211,6 +214,18 @@ void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std:
 
     cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
 
+    // DEBUG (do not commit): reserve CUEST_DEBUG_BALLAST_GIB GiB of device memory before the
+    // workspace query, to test whether the transform workspace tracks free memory or system size.
+    void* d_ballast = nullptr;
+    if (const char* ballast_env = std::getenv("CUEST_DEBUG_BALLAST_GIB")) {
+        const double ballast_gib = std::atof(ballast_env);
+        const size_t ballast_bytes = static_cast<size_t>(ballast_gib * 1024.0 * 1024.0 * 1024.0);
+        if (ballast_bytes > 0) {
+            cuest_common::print_memory_row("DEBUG ballast", ballast_bytes, 0);
+            CHECK_CUDA(cudaMalloc(&d_ballast, ballast_bytes));
+        }
+    }
+
     CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(
         cuest_handle,
         cuest_df_plan_,
@@ -229,6 +244,9 @@ void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std:
     // peak memory usage is bound by the allocation of this workspace + the size of the Bia & MO coefficient buffers if using integral direct
     cuestWorkspace_t* temporaryDFMOWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
 
+    CHECK_CUDA(cudaDeviceSynchronize());  // DEBUG (do not commit)
+    const auto t_start = std::chrono::steady_clock::now();
+
     CHECK_CUEST(cuestDFMOIntegralsCompute(
         cuest_handle,
         cuest_df_plan_,
@@ -242,7 +260,13 @@ void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std:
         d_Cright,
         d_out));
 
+    // DEBUG (do not commit): wall time of the transform alone
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const double t_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    outfile->Printf("    DEBUG AO->MO transform time: %.3f s\n", t_sec);
+
     cuest_common::freeWorkspace(temporaryDFMOWorkspace);
+    if (d_ballast) CHECK_CUDA(cudaFree(d_ballast));  // DEBUG (do not commit)
     CHECK_CUEST(cuestParametersDestroy(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, params));
 }
 
