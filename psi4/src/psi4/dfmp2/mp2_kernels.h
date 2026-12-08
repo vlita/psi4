@@ -8,10 +8,12 @@ void pair_amplitudes_ij(int i, int j, int nvir, const double* iajb, const double
 
 // The kernels below are adapted from the CUDALibrarySamples mp2-grad-1 example; all matrices are row-major
 
-// T[a, b] = 2 t[a, b] - t[b, a] for one (nvir, nvir) amplitude pair block (t and T must not alias)
+// T[a, b] = 2 t[a, b] - t[b, a] for one (nvir, nvir) amplitude pair block.
+// t and T must be separate buffers: computed in place, T[a, b] would overwrite t[a, b] before T[b, a] reads it.
 void pair_tau(int nvir, const double* t, double* T, cudaStream_t stream);
 
-// y[a, i] = beta y[a, i] + alpha x[a, i] * w[a, i], where w = (eps_vir[a] - eps_occ[i]) or its inverse (x and y may alias)
+// y[a, i] = beta y[a, i] + alpha x[a, i] * w[a, i], where w = (eps_vir[a] - eps_occ[i]) or its inverse.
+// x and y may be the same buffer (in place), since each element is read and written by the same thread.
 void apply_denominator(int nvir, int nocc, bool invert, double alpha, double beta, const double* eps_occ, const double* eps_vir, const double* x, double* y, cudaStream_t stream);
 
 // matrix[r, c] *= scales[r]

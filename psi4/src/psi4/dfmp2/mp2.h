@@ -174,12 +174,13 @@ class RDFMP2 : public DFMP2 {
     void form_lagrangian_cuest(const double* B_oo, const double* B_ov, const double* B_vv, const double* gamma3,
                                double* W_I_ij, double* W_I_ab, double* half_L_ai_NS, double* half_W_I_ai);
     // veff(P) = J(P) - 1/2 K(P) for an AO density, symmetrized first
-    void form_veff_cuest(cuESTMOInts& jk_ints, const double* P_ao, double* veff);
+    void form_veff_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* P_ao, double* veff);
     // out[a,i] = 2 [C_vir veff(P_ao) C_occ^T]_ai, the occupied-virtual Fock response (Aikens 158)
-    void form_fock_response_cuest(cuESTMOInts& jk_ints, const double* d_C, const double* P_ao, double* out);
+    void form_fock_response_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* P_ao,
+                                  double* out);
     // Preconditioned conjugate gradient solution of the z-vector equations A P_ai = -L_ai (Aikens 163)
-    void solve_z_vector_cuest(cuESTMOInts& jk_ints, const double* d_C, const double* d_eps, const double* minus_L_ai,
-                              double* P_ai);
+    void solve_z_vector_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* d_eps,
+                              const double* minus_L_ai, double* P_ai);
     // Overwrite B[A,pq] with the separable three-center TPDM of densities P1 and P2 (Aikens 174)
     void form_gamma3_separable_cuest(double* B, const double* P1, const double* P2, size_t naux);
     // Store the (relaxed or unrelaxed) OPDM and natural orbitals from a DEVICE spin-summed MO correlation density
