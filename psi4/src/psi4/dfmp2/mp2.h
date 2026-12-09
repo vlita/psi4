@@ -167,18 +167,20 @@ class RDFMP2 : public DFMP2 {
 
     // Manage the full gradient: RI-fitted correlation terms, z-vector, JK-fitted separable terms, one-electron terms
     void form_gradient_cuest();
-    // Amplitudes in one pass over i: the energy, P_ij and P_ab (Aikens 177, 178) and the RI gamma3 (Aikens 171)
-    void form_correlation_intermediates_cuest(const double* B_ov, const double* d_eps, double* P_ij, double* P_ab,
-                                              double* gamma3);
+    // Amplitudes over pairs of occupied blocks, as in form_Pab: the energy, P_ab (Aikens 178) and gamma3 (Aikens 171)
+    void form_Pab_cuest(const double* B_ov, const double* d_eps, double* P_ab, double* gamma3);
+    // Amplitudes again, over pairs of virtual blocks, as in form_Pij: P_ij (Aikens 177)
+    void form_Pij_cuest(const double* B_ov, const double* d_eps, double* P_ij);
     // The non-separable pieces of the generalized Fock matrix and Lagrangian (Aikens 159, 181, 182, 183)
     void form_lagrangian_cuest(const double* B_oo, const double* B_ov, const double* B_vv, const double* gamma3,
                                double* W_I_ij, double* W_I_ab, double* half_L_ai_NS, double* half_W_I_ai);
-    // veff(P) = J(P) - 1/2 K(P) for an AO density, symmetrized first
-    void form_veff_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* P_ao, double* veff);
-    // out[a,i] = 2 [C_vir veff(P_ao) C_occ^T]_ai, the occupied-virtual Fock response (Aikens 158)
-    void form_fock_response_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* P_ao,
+    // veff = J(P) - 1/2 K(P) in the AO basis for an MO density, symmetrized first and factored as in form_Z
+    void form_veff_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* P_mo, double* veff);
+    // out[a,i] = 2 [C_vir veff(P_mo) C_occ^T]_ai, the occupied-virtual Fock response (Aikens 158)
+    void form_fock_response_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* P_mo,
                                   double* out);
-    // Preconditioned conjugate gradient solution of the z-vector equations A P_ai = -L_ai (Aikens 163)
+    // Preconditioned conjugate gradient solution of the z-vector equations A P_ai = -L_ai (Aikens 163), with the
+    // orbital Hessian applied as in CPHFRHamiltonian::product
     void solve_z_vector_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* d_eps,
                               const double* minus_L_ai, double* P_ai);
     // Overwrite B[A,pq] with the separable three-center TPDM of densities P1 and P2 (Aikens 174)

@@ -8,9 +8,23 @@ void pair_amplitudes_ij(int i, int j, int nvir, const double* iajb, const double
 
 // The kernels below are adapted from the CUDALibrarySamples mp2-grad-1 example; all matrices are row-major
 
-// T[a, b] = 2 t[a, b] - t[b, a] for one (nvir, nvir) amplitude pair block.
-// t and T must be separate buffers: computed in place, T[a, b] would overwrite t[a, b] before T[b, a] reads it.
-void pair_tau(int nvir, const double* t, double* T, cudaStream_t stream);
+// Amplitudes for one block pair, as in the T2 loops of RDFMP2::form_Pab and form_Pij.
+// I holds the integrals (x1 y1 | x2 y2) with x occupied and y virtual, stored [x1, y1, x2, y2]: row x1 * ny1 + y1,
+// column x2 * ny2 + y2. With D = eps_x1[x1] + eps_x2[x2] - eps_y1[y1] - eps_y2[y2] and (y1<->y2) the exchange
+// integral (x1 y2 | x2 y1),
+//     t = (x1 y1 | x2 y2) / D                                 written over I
+//     T = [2 (x1 y1 | x2 y2) - (x1 y2 | x2 y1)] / D            written to T
+// The exchange integral must lie in the same block, which holds in two cases:
+//     swap_outer = false: ny1 == ny2 and the y blocks coincide (occupied blocks, all virtuals; form_Pab)
+//                         the exchange element is [x1, y2, x2, y1]
+//     swap_outer = true:  nx1 == nx2 and the x blocks coincide (virtual blocks, all occupieds; form_Pij)
+//                         the exchange element is [x2, y1, x1, y2], the same integral read the other way around
+// Each thread owns an element and its exchange partner, so t can be written in place without a race.
+// If e_ss and e_os are not null, the same-spin and opposite-spin energies of the block are added to them;
+// that costs a stream synchronization.
+void block_amplitudes(int nx1, int ny1, int nx2, int ny2, bool swap_outer, const double* eps_x1, const double* eps_y1,
+                      const double* eps_x2, const double* eps_y2, double* I, double* T, double* e_ss, double* e_os,
+                      cudaStream_t stream);
 
 // y[a, i] = beta y[a, i] + alpha x[a, i] * w[a, i], where w = (eps_vir[a] - eps_occ[i]) or its inverse.
 // x and y may be the same buffer (in place), since each element is read and written by the same thread.
