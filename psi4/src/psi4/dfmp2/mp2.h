@@ -35,6 +35,9 @@
 namespace psi {
 
 class PSIO;
+#ifdef USING_cuEST
+class cuESTMOInts;
+#endif
 
 namespace dfmp2 {
 
@@ -159,6 +162,31 @@ class RDFMP2 : public DFMP2 {
     void form_Bia_cuest();
     // Form the energy contributions using cuEST & cuBLAS
     void form_energy_cuest();
+
+    // => cuEST gradient; references are to Aikens et al., Theor Chem Acc 110, 233 (2003) <= //
+
+    // Manage the full gradient: RI-fitted correlation terms, z-vector, JK-fitted separable terms, one-electron terms
+    void form_gradient_cuest();
+    // Amplitudes over pairs of occupied blocks, as in form_Pab: the energy, P_ab (Aikens 178) and gamma3 (Aikens 171)
+    void form_Pab_cuest(const double* B_ov, const double* d_eps, double* P_ab, double* gamma3);
+    // Amplitudes again, over pairs of virtual blocks, as in form_Pij: P_ij (Aikens 177)
+    void form_Pij_cuest(const double* B_ov, const double* d_eps, double* P_ij);
+    // The non-separable pieces of the generalized Fock matrix and Lagrangian (Aikens 159, 181, 182, 183)
+    void form_lagrangian_cuest(const double* B_oo, const double* B_ov, const double* B_vv, const double* gamma3,
+                               double* W_I_ij, double* W_I_ab, double* half_L_ai_NS, double* half_W_I_ai);
+    // veff = J(P) - 1/2 K(P) in the AO basis for an MO density, symmetrized first and factored as in form_Z
+    void form_veff_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* P_mo, double* veff);
+    // out[a,i] = 2 [C_vir veff(P_mo) C_occ^T]_ai, the occupied-virtual Fock response (Aikens 158)
+    void form_fock_response_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* P_mo,
+                                  double* out);
+    // Preconditioned conjugate gradient solution of the z-vector equations A P_ai = -L_ai (Aikens 163), with the
+    // orbital Hessian applied as in CPHFRHamiltonian::product
+    void solve_z_vector_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* d_eps,
+                              const double* minus_L_ai, double* P_ai);
+    // Overwrite B[A,pq] with the separable three-center TPDM of densities P1 and P2 (Aikens 174)
+    void form_gamma3_separable_cuest(double* B, const double* P1, const double* P2, size_t naux);
+    // Store the (relaxed or unrelaxed) OPDM and natural orbitals from a DEVICE spin-summed MO correlation density
+    void store_opdm_cuest(const double* d_P_mo, bool relaxed);
 #endif
     // Form the energy contributions and gradients
     void form_Pab() override;
@@ -186,6 +214,11 @@ class RDFMP2 : public DFMP2 {
    public:
     RDFMP2(SharedWavefunction ref_wfn, Options& options, std::shared_ptr<PSIO> psio);
     ~RDFMP2() override;
+
+#ifdef USING_cuEST
+    // Dispatches to the cuEST gradient when USE_CUEST is set
+    SharedMatrix compute_gradient() override;
+#endif
 };
 
 class UDFMP2 : public DFMP2 {
