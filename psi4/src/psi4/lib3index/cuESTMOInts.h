@@ -79,11 +79,22 @@ class cuESTMOInts {
     void build_oe_plan();
 
    public:
-    cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options);
+    /// integral_direct: build the DF plan without cached 3-index integrals. Such a plan cannot do exchange
+    /// (compute_K_nonsymmetric returns CUEST_STATUS_INVALID_PLAN), so a plan used for J/K builds must not set it.
+    cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
+                bool integral_direct);
     ~cuESTMOInts();
 
     cuESTMOInts(const cuESTMOInts&) = delete;
     cuESTMOInts& operator=(const cuESTMOInts&) = delete;
+
+    bool integral_direct() const { return integral_direct_ != 0; }
+
+    /// Temporary device bytes the matching compute_* call would allocate, from cuEST's workspace queries (no compute)
+    size_t query_3c_ints(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright) const;
+    size_t query_3c_derivative(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright) const;
+    size_t query_J() const;
+    size_t query_K_nonsymmetric(uint64_t nvec) const;
 
     /**
      * Fitted 3-index MO integrals B(Q|lr) = sum_mn B(Q|mn) C_ml C_nr for each (left, right) pair.
