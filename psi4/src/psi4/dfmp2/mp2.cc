@@ -1042,7 +1042,7 @@ void RDFMP2::form_Bia_cuest() {
     cuest_common::print_memory_header();
 
     // Most likely to OOM here (DFIntPlanCreate) if NOT using integral direct
-    auto mo_ints = std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_);
+    auto mo_ints = std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_, options_.get_bool("CUEST_INTS_DIRECT"));
 
     cuest_common::print_memory_row("Bia buffer", sizeof(double) * naux * naocc * navir, 0);
 
@@ -1409,8 +1409,6 @@ void RDFMP2::form_gradient_cuest() {
     size_t naux_ri = ribasis_->nbf();
     size_t naux_jk = jkbasis->nbf();
 
-    cuest_common::print_memory_header();
-
     // => MO coefficients and orbital energies <= //
 
     // cuEST needs C as [nmo, nao]. The four orbital blocks are concatenated rather than taken from
@@ -1423,8 +1421,6 @@ void RDFMP2::form_gradient_cuest() {
             eps->set(p, eps_block->get(q));
         }
     }
-
-    cuest_common::print_memory_row("MO coefficients", sizeof(double) * ((size_t)nmo * nao + nmo), 0);
 
     double* d_C = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &d_C, sizeof(double) * (size_t)nmo * nao));
@@ -1443,12 +1439,11 @@ void RDFMP2::form_gradient_cuest() {
     // included: the amplitudes only use the active virtuals, but the Lagrangian needs the rest (Aikens 159, 182).
     timer_on("DFMP2 cuEST MO Ints");
 
-    auto mo_ints_ri = std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_);
+    auto mo_ints_ri =
+        std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_, options_.get_bool("CUEST_INTS_DIRECT"));
     check_gradient_memory_cuest(*mo_ints_ri, false);
 
     size_t B_ri_size = naux_ri * ((size_t)nocc * nocc + (size_t)nocc * nvir + (size_t)nvir * nvir);
-    cuest_common::print_memory_row("B_oo, B_ov, B_vv", sizeof(double) * B_ri_size,
-                                   sizeof(double) * (size_t)(3 * nocc + 3 * nvir) * nao);
 
     double* B_ri = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &B_ri, sizeof(double) * B_ri_size));
@@ -1482,8 +1477,6 @@ void RDFMP2::form_gradient_cuest() {
     // => Amplitudes and the correlation density <= //
 
     timer_on("DFMP2 cuEST Amplitudes");
-
-    cuest_common::print_memory_row("gamma3 (RI)", sizeof(double) * naux_ri * naocc * navir, 0);
 
     double* P_ij = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &P_ij, sizeof(double) * (size_t)naocc * naocc));
@@ -1616,7 +1609,8 @@ void RDFMP2::form_gradient_cuest() {
     }
 
     // From here on, the J/K builds and the separable TPDM use the SCF's own fitting basis
-    auto mo_ints_jk = std::make_shared<cuESTMOInts>(basisset_, jkbasis, options_);
+    // Always cached: the J/K builds below need exchange, which an integral-direct plan cannot do
+    auto mo_ints_jk = std::make_shared<cuESTMOInts>(basisset_, jkbasis, options_, false);
     check_gradient_memory_cuest(*mo_ints_jk, true);
 
     double* half_L_ai = nullptr;
@@ -1754,9 +1748,6 @@ void RDFMP2::form_gradient_cuest() {
     // => Two-electron TPDM: reference plus the relaxed-density correction <= //
 
     timer_on("DFMP2 cuEST MO Ints");
-
-    cuest_common::print_memory_header();
-    cuest_common::print_memory_row("B (JK)", sizeof(double) * naux_jk * nmo * nmo, 0);
 
     double* B_jk = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &B_jk, sizeof(double) * naux_jk * nmo * nmo));
@@ -1923,8 +1914,6 @@ void RDFMP2::form_Pab_cuest(const double* B_ov, const double* d_eps, double* P_a
     std::vector<int> i_starts = block_starts(naocc, max_i);
     size_t nIv = (size_t)max_i * navir;
 
-    cuest_common::print_memory_row("P_ab blocks", 0, sizeof(double) * (2 * naux * nIv + 2 * nIv * nIv));
-
     double* Bia = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &Bia, sizeof(double) * naux * nIv));
     double* Bjb = nullptr;
@@ -2008,8 +1997,6 @@ void RDFMP2::form_Pij_cuest(const double* B_ov, const double* d_eps, double* P_i
     int max_a = device_block_size(navir, 2.0 * naocc * naocc, 2.0 * naocc * naux, "P_ij");
     std::vector<int> a_starts = block_starts(navir, max_a);
     size_t nVi = (size_t)max_a * naocc;
-
-    cuest_common::print_memory_row("P_ij blocks", 0, sizeof(double) * (2 * naux * nVi + 2 * nVi * nVi));
 
     double* Bia = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &Bia, sizeof(double) * naux * nVi));
@@ -2403,10 +2390,10 @@ void RDFMP2::form_gamma3_separable_cuest(double* B, const double* P1, const doub
     CHECK_CUDA(cudaFree(block));
 }
 void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
-    // Each leg's peak is the sum of the buffers live at its worst point, as allocated in form_gradient_cuest and
+    // Each step's peak is the sum of the buffers live at its worst point, as allocated in form_gradient_cuest and
     // the helpers it calls, plus cuEST's temporary workspace from its own workspace queries. Only buffers allocated
     // after the plan count: everything allocated before it (the plan included) is already out of cudaMemGetInfo's
-    // free memory. Buffers freed during a leg but allocated before the plan are counted as still held, which errs
+    // free memory. Buffers freed during a step but allocated before the plan are counted as still held, which errs
     // high by at most a few nmo^2.
     size_t nfocc = Cfocc_->colspi()[0];
     size_t naocc = Caocc_->colspi()[0];
@@ -2419,7 +2406,7 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
     size_t natom = molecule_->natom();
     const size_t d = sizeof(double);
 
-    std::vector<std::pair<std::string, size_t>> legs;
+    std::vector<std::pair<std::string, size_t>> steps;
 
     if (!jk) {
         size_t naux = ribasis_->nbf();
@@ -2432,15 +2419,15 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
         size_t min_block = std::max(2 * navir * navir + 2 * navir * naux, 2 * naocc * naocc + 2 * naocc * naux);
 
         // B_ri, C_left, C_right
-        legs.push_back({"RI MO ints", d * (B + 3 * (nocc + nvir) * nao) +
-                                          ints.query_3c_ints({nocc, nocc, nvir}, {nocc, nvir, nvir})});
+        steps.push_back({"RI MO ints", d * (B + 3 * (nocc + nvir) * nao) +
+                                           ints.query_3c_ints({nocc, nocc, nvir}, {nocc, nvir, nvir})});
         // + P_ij, P_ab, gamma3, the smallest P_ab / P_ij blocks
-        legs.push_back({"Amplitudes (min)", d * (B + P + gamma3 + min_block)});
+        steps.push_back({"Amplitudes (min)", d * (B + P + gamma3 + min_block)});
         // + W_I_ij, W_I_ab, half_L_ai_NS, half_W_I_ai
-        legs.push_back({"Lagrangian", d * (B + P + gamma3 + W)});
+        steps.push_back({"Lagrangian", d * (B + P + gamma3 + W)});
         // B_ri released
-        legs.push_back({"RI MO derivative",
-                        d * (P + gamma3 + W + 3 * natom) + ints.query_3c_derivative({naocc}, {navir})});
+        steps.push_back({"RI MO derivative",
+                         d * (P + gamma3 + W + 3 * natom) + ints.query_3c_derivative({naocc}, {navir})});
     } else {
         size_t naux = get_basisset("DF_BASIS_SCF")->nbf();
         size_t qJ = ints.query_J();
@@ -2454,21 +2441,23 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
                                 d * (2 * nmo * nao + nmo + nao * nao) + std::max(qJ, ints.query_K_nonsymmetric(nmo))});
 
         // v, scratch, half_L_ai
-        legs.push_back({"Fock response", d * (nao * nao + nvir * nao + nvir * nocc) + veff});
+        steps.push_back({"Fock response", d * (nao * nao + nvir * nao + nvir * nocc) + veff});
         // half_L_ai, half_P_ai; left, D, D_sym, J, K, scratch; r, p, zr, Ap
-        legs.push_back({"Z-vector", d * (2 * nvir * nocc + nocc * nao + 4 * nao * nao + nvir * nao + 4 * nvir * nocc) +
-                                        std::max(qJ, qK_occ)});
+        steps.push_back({"Z-vector",
+                         d * (2 * nvir * nocc + nocc * nao + 4 * nao * nao + nvir * nao + 4 * nvir * nocc) +
+                             std::max(qJ, qK_occ)});
 
         if (!options_.get_bool("ONEPDM")) {
             // W_I_ao, W_II_ao, P_ao, p1, W_hf, veff, scratch_ao, W_III_ao
-            legs.push_back({"W terms", d * 8 * nao * nao + veff});
+            steps.push_back({"W terms", d * 8 * nao * nao + veff});
             // the seven AO matrices left once veff is released
             size_t ao = 7 * nao * nao;
             size_t B = naux * nmo * nmo;
-            legs.push_back({"B (JK)", d * (ao + B) + ints.query_3c_ints({nmo}, {nmo})});
+            steps.push_back({"B (JK)", d * (ao + B) + ints.query_3c_ints({nmo}, {nmo})});
             // + P_hf_mo, P_total_mo; g1, g2, scratch, block in form_gamma3_separable_cuest
-            legs.push_back({"gamma3 (JK)", d * (ao + B + 4 * nmo * nmo + 2 * naux)});
-            legs.push_back({"JK MO derivative", d * (ao + B + 3 * natom) + ints.query_3c_derivative({nmo}, {nmo})});
+            steps.push_back({"gamma3 (JK)", d * (ao + B + 4 * nmo * nmo + 2 * naux)});
+            steps.push_back({"JK MO derivative",
+                             d * (ao + B + 3 * natom) + ints.query_3c_derivative({nmo}, {nmo})});
         }
     }
 
@@ -2485,12 +2474,13 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
 
     outfile->Printf("\n  ==> cuEST %s Gradient Memory, %s [GiB] <==\n\n", fit, direct ? "integral-direct" : "cached");
     outfile->Printf("    Usable: %.3f\n\n", usable / gib);
-    outfile->Printf("    %-20s %12s\n", "Leg", "Peak");
+    outfile->Printf("    %-20s %12s\n", "Step", "Peak");
     outfile->Printf("    %-20s %12s\n", "--------------------", "----------");
     const std::pair<std::string, size_t>* worst = nullptr;
-    for (const auto& leg : legs) {
-        outfile->Printf("    %-20s %12.3f%s\n", leg.first.c_str(), leg.second / gib, leg.second > usable ? "  *" : "");
-        if (!worst || leg.second > worst->second) worst = &leg;
+    for (const auto& step : steps) {
+        outfile->Printf("    %-20s %12.3f%s\n", step.first.c_str(), step.second / gib,
+                        step.second > usable ? "  *" : "");
+        if (!worst || step.second > worst->second) worst = &step;
     }
     outfile->Printf("\n");
 
@@ -2500,7 +2490,7 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
                  "DFMP2: the cuEST gradient will not fit in device memory. The %s step \"%s\" needs %.3f GiB on top "
                  "of the %s plan, and %.3f GiB is usable.%s",
                  fit, worst->first.c_str(), worst->second / gib, direct ? "integral-direct" : "cached", usable / gib,
-                 direct ? "" : " Try integral-direct mode (set cuest_ints_direct true).");
+                 (direct || jk) ? "" : " Try integral-direct mode (set cuest_ints_direct true).");
         throw PSIEXCEPTION(msg);
     }
 }

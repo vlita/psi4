@@ -79,7 +79,10 @@ class cuESTMOInts {
     void build_oe_plan();
 
    public:
-    cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options);
+    /// integral_direct: build the DF plan without cached 3-index integrals. Such a plan cannot do exchange
+    /// (compute_K_nonsymmetric returns CUEST_STATUS_INVALID_PLAN), so a plan used for J/K builds must not set it.
+    cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
+                bool integral_direct);
     ~cuESTMOInts();
 
     cuESTMOInts(const cuESTMOInts&) = delete;

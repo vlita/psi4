@@ -44,11 +44,12 @@
 
 namespace psi {
 
-cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options)
+cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
+                         bool integral_direct)
     : primary_(primary), 
       auxiliary_(auxiliary), 
       pq_threshold_(1.0E-14), 
-      integral_direct_(false)
+      integral_direct_(integral_direct)
 {
     if (!primary_ || !auxiliary_) {
         throw PSIEXCEPTION("cuESTMOInts: primary and auxiliary basis sets must be non-null.");
@@ -58,7 +59,6 @@ cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<Basi
     }
     
     pq_threshold_ = options.get_double("INTS_TOLERANCE");
-    integral_direct_ = options.get_bool("CUEST_INTS_DIRECT"); 
     common_init();
 }
 
@@ -117,9 +117,6 @@ void cuESTMOInts::common_init() {
         &temporaryWorkspaceDescriptor,
         nullptr));
 
-    cuest_common::print_memory_row("AO pair list", persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
-                                   temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
-
     cuest_pair_list_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
     cuestWorkspace_t* temporaryPairListWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
 
@@ -161,9 +158,6 @@ void cuESTMOInts::common_init() {
         &persistentWorkspaceDescriptor,
         &temporaryWorkspaceDescriptor,
         nullptr));
-
-    cuest_common::print_memory_row("DF plan", persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
-                                   temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
 
     // peak memory usage is bound by the allocation of these two workspaces if NOT using integral direct
     cuest_dfint_plan_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
@@ -224,8 +218,6 @@ void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std:
         d_Cright,
         d_out));
 
-    cuest_common::print_memory_row("AO->MO transform", 0, temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
-
     // peak memory usage is bound by the allocation of this workspace + the size of the Bia & MO coefficient buffers if using integral direct
     cuestWorkspace_t* temporaryDFMOWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
 
@@ -283,8 +275,6 @@ void cuESTMOInts::compute_3c_derivative(const std::vector<uint64_t>& nleft, cons
         d_Cright,
         d_tpdm,
         d_grad));
-
-    cuest_common::print_memory_row("MO derivative", 0, temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
 
     cuestWorkspace_t* temporaryWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
 
@@ -464,9 +454,6 @@ void cuESTMOInts::build_oe_plan() {
         &persistentWorkspaceDescriptor,
         &temporaryWorkspaceDescriptor,
         &cuest_oe_plan_));
-
-    cuest_common::print_memory_row("OE plan", persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
-                                   temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
 
     cuest_oeint_plan_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
     cuestWorkspace_t* temporaryOEIntPlanWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);

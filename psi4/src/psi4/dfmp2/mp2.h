@@ -185,8 +185,8 @@ class RDFMP2 : public DFMP2 {
                               const double* minus_L_ai, double* P_ai);
     // Overwrite B[A,pq] with the separable three-center TPDM of densities P1 and P2 (Aikens 174)
     void form_gamma3_separable_cuest(double* B, const double* P1, const double* P2, size_t naux);
-    // Size every gradient leg that runs on this plan (the RI legs, or the JK legs if jk) before any of them runs, and
-    // throw if one will not fit in the free device memory
+    // Size every gradient step that runs on this plan (the RI steps, or the JK steps if jk) before any of them runs,
+    // and throw if one will not fit in the free device memory
     void check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk);
     // Store the (relaxed or unrelaxed) OPDM and natural orbitals from a DEVICE spin-summed MO correlation density
     void store_opdm_cuest(const double* d_P_mo, bool relaxed);
