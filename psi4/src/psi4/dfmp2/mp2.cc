@@ -59,6 +59,7 @@
 #ifdef USING_cuEST
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1442,7 +1443,7 @@ void RDFMP2::form_gradient_cuest() {
     // included: the amplitudes only use the active virtuals, but the Lagrangian needs the rest (Aikens 159, 182).
     timer_on("DFMP2 cuEST MO Ints");
 
-    auto mo_ints_ri = std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_);
+    auto mo_ints_ri = build_gradient_mo_ints_cuest(ribasis_, false);
 
     size_t B_ri_size = naux_ri * ((size_t)nocc * nocc + (size_t)nocc * nvir + (size_t)nvir * nvir);
     cuest_common::print_memory_row("B_oo, B_ov, B_vv", sizeof(double) * B_ri_size,
@@ -1614,7 +1615,7 @@ void RDFMP2::form_gradient_cuest() {
     }
 
     // From here on, the J/K builds and the separable TPDM use the SCF's own fitting basis
-    auto mo_ints_jk = std::make_shared<cuESTMOInts>(basisset_, jkbasis, options_);
+    auto mo_ints_jk = build_gradient_mo_ints_cuest(jkbasis, true);
 
     double* half_L_ai = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &half_L_ai, sizeof(double) * (size_t)nvir * nocc));
@@ -2398,6 +2399,144 @@ void RDFMP2::form_gamma3_separable_cuest(double* B, const double* P1, const doub
     CHECK_CUDA(cudaFree(g2));
     CHECK_CUDA(cudaFree(scratch));
     CHECK_CUDA(cudaFree(block));
+}
+size_t RDFMP2::estimate_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
+    // Each leg's peak is the sum of the buffers live at its worst point, as allocated in form_gradient_cuest and
+    // the helpers it calls, plus cuEST's temporary workspace from its own workspace queries. Only buffers allocated
+    // after the plan count: everything allocated before it (the plan included) is already out of cudaMemGetInfo's
+    // free memory. Buffers freed during a leg but allocated before the plan are counted as still held, which errs
+    // high by at most a few nmo^2.
+    size_t nfocc = Cfocc_->colspi()[0];
+    size_t naocc = Caocc_->colspi()[0];
+    size_t navir = Cavir_->colspi()[0];
+    size_t nfvir = Cfvir_->colspi()[0];
+    size_t nocc = nfocc + naocc;
+    size_t nvir = navir + nfvir;
+    size_t nmo = nocc + nvir;
+    size_t nao = basisset_->nbf();
+    size_t natom = molecule_->natom();
+    const size_t d = sizeof(double);
+
+    std::vector<std::pair<std::string, size_t>> legs;
+
+    if (!jk) {
+        size_t naux = ribasis_->nbf();
+        size_t B = naux * (nocc * nocc + nocc * nvir + nvir * nvir);
+        size_t gamma3 = naux * naocc * navir;
+        size_t P = naocc * naocc + navir * navir;
+        size_t W = nocc * nocc + nvir * nvir + 2 * nvir * nocc;
+        // form_Pab / form_Pij size their blocks to the free memory (device_block_size); a block of width 1 is the least
+        // they can run with
+        size_t min_block = std::max(2 * navir * navir + 2 * navir * naux, 2 * naocc * naocc + 2 * naocc * naux);
+
+        // B_ri, C_left, C_right
+        legs.push_back({"RI MO ints", d * (B + 3 * (nocc + nvir) * nao) +
+                                          ints.query_3c_ints({nocc, nocc, nvir}, {nocc, nvir, nvir})});
+        // + P_ij, P_ab, gamma3, the smallest P_ab / P_ij blocks
+        legs.push_back({"Amplitudes (min)", d * (B + P + gamma3 + min_block)});
+        // + W_I_ij, W_I_ab, half_L_ai_NS, half_W_I_ai
+        legs.push_back({"Lagrangian", d * (B + P + gamma3 + W)});
+        // B_ri released
+        legs.push_back({"RI MO derivative",
+                        d * (P + gamma3 + W + 3 * natom) + ints.query_3c_derivative({naocc}, {navir})});
+    } else {
+        size_t naux = get_basisset("DF_BASIS_SCF")->nbf();
+        size_t qJ = ints.query_J();
+        size_t qK_occ = ints.query_K_nonsymmetric(nocc);
+
+        // form_veff_cuest at full rank (nkeep = nmo): the eigensolve (P_sym, evals, cuSOLVER's work, bounded by
+        // LAPACK's dsyevd lwork 1 + 6n + 2n^2), then the factors (right, lambda, P_sym), then left, right, D and the
+        // J or K workspace
+        size_t lwork = 1 + 6 * nmo + 2 * nmo * nmo;
+        size_t veff = std::max({d * (nmo * nmo + nmo + lwork), d * (nmo * nmo + nmo + nmo * nao + nmo),
+                                d * (2 * nmo * nao + nmo + nao * nao) + std::max(qJ, ints.query_K_nonsymmetric(nmo))});
+
+        // v, scratch, half_L_ai
+        legs.push_back({"Fock response", d * (nao * nao + nvir * nao + nvir * nocc) + veff});
+        // half_L_ai, half_P_ai; left, D, D_sym, J, K, scratch; r, p, zr, Ap
+        legs.push_back({"Z-vector", d * (2 * nvir * nocc + nocc * nao + 4 * nao * nao + nvir * nao + 4 * nvir * nocc) +
+                                        std::max(qJ, qK_occ)});
+
+        if (!options_.get_bool("ONEPDM")) {
+            // W_I_ao, W_II_ao, P_ao, p1, W_hf, veff, scratch_ao, W_III_ao
+            legs.push_back({"W terms", d * 8 * nao * nao + veff});
+            // the seven AO matrices left once veff is released
+            size_t ao = 7 * nao * nao;
+            size_t B = naux * nmo * nmo;
+            legs.push_back({"B (JK)", d * (ao + B) + ints.query_3c_ints({nmo}, {nmo})});
+            // + P_hf_mo, P_total_mo; g1, g2, scratch, block in form_gamma3_separable_cuest
+            legs.push_back({"gamma3 (JK)", d * (ao + B + 4 * nmo * nmo + 2 * naux)});
+            legs.push_back({"JK MO derivative", d * (ao + B + 3 * natom) + ints.query_3c_derivative({nmo}, {nmo})});
+        }
+    }
+
+    size_t peak = 0;
+    outfile->Printf("    %-20s %12s\n", "Leg", "Peak");
+    outfile->Printf("    %-20s %12s\n", "--------------------", "----------");
+    for (const auto& leg : legs) {
+        outfile->Printf("    %-20s %12.3f\n", leg.first.c_str(), leg.second / cuest_common::bytes_per_gib);
+        peak = std::max(peak, leg.second);
+    }
+    return peak;
+}
+std::shared_ptr<cuESTMOInts> RDFMP2::build_gradient_mo_ints_cuest(std::shared_ptr<BasisSet> auxiliary, bool jk) {
+    // Leave room for what the estimate does not see: cuBLAS / cuSOLVER workspaces, the one-electron plan, the small
+    // per-call buffers, and allocator fragmentation
+    const double usable_fraction = 0.95;
+    const char* fit = jk ? "JK" : "RI";
+
+    const double gib = cuest_common::bytes_per_gib;
+
+    auto free_bytes = []() {
+        size_t free_b = 0, total_b = 0;
+        CHECK_CUDA(cudaMemGetInfo(&free_b, &total_b));
+        return free_b;
+    };
+
+    // Cached 3-index integrals first, then integral-direct. CUEST_INTS_DIRECT forces direct.
+    std::vector<bool> modes = {false, true};
+    if (options_.get_bool("CUEST_INTS_DIRECT")) modes = {true};
+
+    std::string report;
+    for (bool direct : modes) {
+        const char* mode = direct ? "integral-direct" : "cached";
+
+        size_t free_before = free_bytes();
+        auto plan = cuESTMOInts::query_df_plan(basisset_, auxiliary, options_, direct);
+        size_t plan_peak = plan.persistent + plan.temporary;
+
+        outfile->Printf("\n  ==> cuEST %s Gradient Memory, %s [GiB] <==\n\n", fit, mode);
+        outfile->Printf("    Free:              %12.3f\n", free_before / gib);
+        outfile->Printf("    Plan persistent:   %12.3f\n", plan.persistent / gib);
+        outfile->Printf("    Plan temporary:    %12.3f\n\n", plan.temporary / gib);
+
+        char line[256];
+        if (plan_peak > usable_fraction * free_before) {
+            snprintf(line, sizeof(line), "  %s %s: plan needs %.3f GiB, %.3f GiB usable\n", fit, mode,
+                     plan_peak / gib, usable_fraction * free_before / gib);
+            outfile->Printf("%s", line);
+            report += line;
+            continue;
+        }
+
+        auto ints = std::make_shared<cuESTMOInts>(basisset_, auxiliary, options_, direct);
+
+        size_t free_after = free_bytes();
+        size_t peak = estimate_gradient_memory_cuest(*ints, jk);
+
+        if (peak <= usable_fraction * free_after) {
+            outfile->Printf("\n  Using %s %s integrals: peak %.3f GiB, %.3f GiB usable.\n\n", mode, fit,
+                            peak / gib, usable_fraction * free_after / gib);
+            return ints;
+        }
+
+        snprintf(line, sizeof(line), "  %s %s: legs need %.3f GiB, %.3f GiB usable\n", fit, mode,
+                 peak / gib, usable_fraction * free_after / gib);
+        outfile->Printf("\n%s", line);
+        report += line;
+    }
+
+    throw PSIEXCEPTION(std::string("DFMP2: the cuEST gradient does not fit in device memory.\n") + report);
 }
 void RDFMP2::store_opdm_cuest(const double* d_P_mo, bool relaxed) {
     int nocc = Cfocc_->colspi()[0] + Caocc_->colspi()[0];
