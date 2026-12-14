@@ -405,7 +405,7 @@ size_t cuESTMOInts::query_3c_derivative(const std::vector<uint64_t>& nleft,
     variableBufferSize.hostBufferSizeInBytes = 0;
     variableBufferSize.deviceBufferSizeInBytes = 2000000000;
 
-    // TODO: confirm in the cuEST docs that the derivative query, like the MO-integral one, takes NULL buffers
+    // the coefficient, TPDM and gradient buffers are optional in the query
     cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
     CHECK_CUEST(cuestDFMOIntegralsDerivativeComputeWorkspaceQuery(
         cuest_handle, cuest_df_plan_, params, &variableBufferSize, &temporaryWorkspaceDescriptor,
