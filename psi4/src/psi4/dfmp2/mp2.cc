@@ -1609,9 +1609,12 @@ void RDFMP2::form_gradient_cuest() {
     }
 
     // From here on, the J/K builds and the separable TPDM use the SCF's own fitting basis
-    // Always cached: the J/K builds below need exchange, which an integral-direct plan cannot do
+    // Always cached: the J/K builds below need exchange, which an integral-direct plan cannot do. In cached mode the
+    // same plan carries on to the separable TPDM, so its steps are sized here too; in integral-direct mode they get a
+    // direct plan of their own once the last exchange build is done.
+    bool ints_direct = options_.get_bool("CUEST_INTS_DIRECT");
     auto mo_ints_jk = std::make_shared<cuESTMOInts>(basisset_, jkbasis, options_, false);
-    check_gradient_memory_cuest(*mo_ints_jk, true);
+    check_gradient_memory_cuest(*mo_ints_jk, true, true, !ints_direct);
 
     double* half_L_ai = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &half_L_ai, sizeof(double) * (size_t)nvir * nocc));
@@ -1744,6 +1747,14 @@ void RDFMP2::form_gradient_cuest() {
     CHECK_CUDA(cudaFree(veff));
 
     timer_off("DFMP2 cuEST W");
+
+    // That was the last exchange build. In integral-direct mode the cached plan is released before the direct one is
+    // built, so the two are never held at once.
+    if (ints_direct) {
+        mo_ints_jk.reset();
+        mo_ints_jk = std::make_shared<cuESTMOInts>(basisset_, jkbasis, options_, true);
+        check_gradient_memory_cuest(*mo_ints_jk, true, false, true);
+    }
 
     // => Two-electron TPDM: reference plus the relaxed-density correction <= //
 
@@ -2389,7 +2400,7 @@ void RDFMP2::form_gamma3_separable_cuest(double* B, const double* P1, const doub
     CHECK_CUDA(cudaFree(scratch));
     CHECK_CUDA(cudaFree(block));
 }
-void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
+void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk, bool response, bool tpdm) {
     // Each step's peak is the sum of the buffers live at its worst point, as allocated in form_gradient_cuest and
     // the helpers it calls, plus cuEST's temporary workspace from its own workspace queries. Only buffers allocated
     // after the plan count: everything allocated before it (the plan included) is already out of cudaMemGetInfo's
@@ -2407,6 +2418,8 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
     const size_t d = sizeof(double);
 
     std::vector<std::pair<std::string, size_t>> steps;
+    // Steps from here on would shrink in integral-direct mode; the J/K steps would not, as they are always cached
+    size_t first_tpdm = jk ? (size_t)-1 : 0;
 
     if (!jk) {
         size_t naux = ribasis_->nbf();
@@ -2430,28 +2443,37 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
                          d * (P + gamma3 + W + 3 * natom) + ints.query_3c_derivative({naocc}, {navir})});
     } else {
         size_t naux = get_basisset("DF_BASIS_SCF")->nbf();
-        size_t qJ = ints.query_J();
-        size_t qK_occ = ints.query_K_nonsymmetric(nocc);
 
-        // form_veff_cuest at full rank (nkeep = nmo): the eigensolve (P_sym, evals, cuSOLVER's work, bounded by
-        // LAPACK's dsyevd lwork 1 + 6n + 2n^2), then the factors (right, lambda, P_sym), then left, right, D and the
-        // J or K workspace
-        size_t lwork = 1 + 6 * nmo + 2 * nmo * nmo;
-        size_t veff = std::max({d * (nmo * nmo + nmo + lwork), d * (nmo * nmo + nmo + nmo * nao + nmo),
-                                d * (2 * nmo * nao + nmo + nao * nao) + std::max(qJ, ints.query_K_nonsymmetric(nmo))});
+        if (response) {
+            // The exchange queries need the cached plan; an integral-direct one rejects them
+            size_t qJ = ints.query_J();
+            size_t qK_occ = ints.query_K_nonsymmetric(nocc);
 
-        // v, scratch, half_L_ai
-        steps.push_back({"Fock response", d * (nao * nao + nvir * nao + nvir * nocc) + veff});
-        // half_L_ai, half_P_ai; left, D, D_sym, J, K, scratch; r, p, zr, Ap
-        steps.push_back({"Z-vector",
-                         d * (2 * nvir * nocc + nocc * nao + 4 * nao * nao + nvir * nao + 4 * nvir * nocc) +
-                             std::max(qJ, qK_occ)});
+            // form_veff_cuest at full rank (nkeep = nmo): the eigensolve (P_sym, evals, cuSOLVER's work, bounded by
+            // LAPACK's dsyevd lwork 1 + 6n + 2n^2), then the factors (right, lambda, P_sym), then left, right, D and
+            // the J or K workspace
+            size_t lwork = 1 + 6 * nmo + 2 * nmo * nmo;
+            size_t veff =
+                std::max({d * (nmo * nmo + nmo + lwork), d * (nmo * nmo + nmo + nmo * nao + nmo),
+                          d * (2 * nmo * nao + nmo + nao * nao) + std::max(qJ, ints.query_K_nonsymmetric(nmo))});
 
-        if (!options_.get_bool("ONEPDM")) {
-            // W_I_ao, W_II_ao, P_ao, p1, W_hf, veff, scratch_ao, W_III_ao
-            steps.push_back({"W terms", d * 8 * nao * nao + veff});
-            // the seven AO matrices left once veff is released
-            size_t ao = 7 * nao * nao;
+            // v, scratch, half_L_ai
+            steps.push_back({"Fock response", d * (nao * nao + nvir * nao + nvir * nocc) + veff});
+            // half_L_ai, half_P_ai; left, D, D_sym, J, K, scratch; r, p, zr, Ap
+            steps.push_back({"Z-vector",
+                             d * (2 * nvir * nocc + nocc * nao + 4 * nao * nao + nvir * nao + 4 * nvir * nocc) +
+                                 std::max(qJ, qK_occ)});
+
+            if (!options_.get_bool("ONEPDM")) {
+                // W_I_ao, W_II_ao, P_ao, p1, W_hf, veff, scratch_ao, W_III_ao
+                steps.push_back({"W terms", d * 8 * nao * nao + veff});
+            }
+        }
+
+        if (tpdm && !options_.get_bool("ONEPDM")) {
+            first_tpdm = steps.size();
+            // the seven AO matrices left once veff is released; already allocated if this plan was built after them
+            size_t ao = response ? 7 * nao * nao : 0;
             size_t B = naux * nmo * nmo;
             steps.push_back({"B (JK)", d * (ao + B) + ints.query_3c_ints({nmo}, {nmo})});
             // + P_hf_mo, P_total_mo; g1, g2, scratch, block in form_gamma3_separable_cuest
@@ -2490,7 +2512,9 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
                  "DFMP2: the cuEST gradient will not fit in device memory. The %s step \"%s\" needs %.3f GiB on top "
                  "of the %s plan, and %.3f GiB is usable.%s",
                  fit, worst->first.c_str(), worst->second / gib, direct ? "integral-direct" : "cached", usable / gib,
-                 (direct || jk) ? "" : " Try integral-direct mode (set cuest_ints_direct true).");
+                 (!direct && (size_t)(worst - steps.data()) >= first_tpdm)
+                     ? " Try integral-direct mode (set cuest_ints_direct true)."
+                     : "");
         throw PSIEXCEPTION(msg);
     }
 }
