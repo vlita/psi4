@@ -2463,7 +2463,7 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
 
     // Leave room for what the estimate does not see: cuBLAS / cuSOLVER workspaces, the one-electron plan, small
     // per-call buffers, and allocator fragmentation
-    const double usable_fraction = 0.95;
+    const double usable_fraction = 0.9;
     const double gib = cuest_common::bytes_per_gib;
     size_t free_bytes = 0, total_bytes = 0;
     CHECK_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
