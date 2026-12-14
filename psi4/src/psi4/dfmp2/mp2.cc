@@ -2477,6 +2477,35 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk, bool 
             steps.push_back({"gamma3 (JK)", d * (ao + B + 4 * nmo * nmo + 2 * naux)});
             steps.push_back({"JK MO derivative",
                              d * (ao + B + 3 * natom) + ints.query_3c_derivative({nmo}, {nmo})});
+
+            // TEMP (do not commit): workspace queries for an occupied-restricted separable TPDM
+            {
+                const double g = cuest_common::bytes_per_gib;
+                size_t half = nmo / 2;
+                std::vector<uint64_t> ones(nmo, 1);
+                // exchange (occ x L, occ x R) + Coulomb P2 (occ x occ) + Coulomb P1 (nmo 1x1 batches), one call
+                std::vector<uint64_t> all_left = {nocc, nocc, nocc};
+                std::vector<uint64_t> all_right = {half, nmo - half, nocc};
+                all_left.insert(all_left.end(), ones.begin(), ones.end());
+                all_right.insert(all_right.end(), ones.begin(), ones.end());
+                outfile->Printf("\n  ==> TEMP: JK 3c workspace queries [GiB] <==\n\n");
+                outfile->Printf("    nmo = %zu, nocc = %zu, naux = %zu\n\n", nmo, nocc, naux);
+                outfile->Printf("    %-44s %10.3f\n", "ints  nmo x nmo", ints.query_3c_ints({nmo}, {nmo}) / g);
+                outfile->Printf("    %-44s %10.3f\n", "ints  occ x nmo", ints.query_3c_ints({nocc}, {nmo}) / g);
+                outfile->Printf("    %-44s %10.3f\n", "deriv nmo x nmo",
+                                ints.query_3c_derivative({nmo}, {nmo}) / g);
+                outfile->Printf("    %-44s %10.3f\n", "deriv occ x nmo",
+                                ints.query_3c_derivative({nocc}, {nmo}) / g);
+                outfile->Printf("    %-44s %10.3f\n", "deriv occ x nmo/2, occ x nmo/2 (2 batches)",
+                                ints.query_3c_derivative({nocc, nocc}, {half, nmo - half}) / g);
+                outfile->Printf("    %-44s %10.3f\n", "deriv occ x occ",
+                                ints.query_3c_derivative({nocc}, {nocc}) / g);
+                outfile->Printf("    %-44s %10.3f\n", "deriv nmo 1x1 batches",
+                                ints.query_3c_derivative(ones, ones) / g);
+                outfile->Printf("    %-44s %10.3f\n", "deriv all of the above in one call",
+                                ints.query_3c_derivative(all_left, all_right) / g);
+                outfile->Printf("\n");
+            }
         }
     }
 
