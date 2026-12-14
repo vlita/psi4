@@ -1750,52 +1750,67 @@ void RDFMP2::form_gradient_cuest() {
 
     // => Two-electron TPDM: reference plus the relaxed-density correction <= //
 
-    timer_on("DFMP2 cuEST MO Ints");
-
-    cuest_common::print_memory_header();
-    cuest_common::print_memory_row("B (JK)", sizeof(double) * naux_jk * nmo * nmo, 0);
-
-    double* B_jk = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &B_jk, sizeof(double) * naux_jk * nmo * nmo));
-    mo_ints_jk->compute_3c_ints({(uint64_t)nmo}, {(uint64_t)nmo}, d_C, d_C, B_jk);
-
-    timer_off("DFMP2 cuEST MO Ints");
-
-    timer_on("DFMP2 cuEST Gamma3");
-
-    double* P_hf_mo = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &P_hf_mo, sizeof(double) * (size_t)nmo * nmo));
-    CHECK_CUDA(cudaMemset(P_hf_mo, 0, sizeof(double) * (size_t)nmo * nmo));
-    set_diagonal(nocc, nmo, 2.0, P_hf_mo, stream_handle);
-
-    double* P_total_mo = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &P_total_mo, sizeof(double) * (size_t)nmo * nmo));
-    C_DCOPY_CUBLAS(cublas_handle, nmo * nmo, P_mo, 1, P_total_mo, 1);
-    C_DAXPY_CUBLAS(cublas_handle, nmo * nmo, 0.5, P_hf_mo, 1, P_total_mo, 1);
-
-    // eq. (174); B_jk is overwritten with gamma3
-    form_gamma3_separable_cuest(B_jk, P_total_mo, P_hf_mo, naux_jk);
-    double* gamma3_jk = B_jk;
-
-    CHECK_CUDA(cudaFree(P_hf_mo));
-    CHECK_CUDA(cudaFree(P_total_mo));
-    CHECK_CUDA(cudaFree(P_mo));
-    CHECK_CUDA(cudaFree(scratch_mo));
-
-    timer_off("DFMP2 cuEST Gamma3");
-
-    // => Contract every piece with the derivative integrals <= //
-
-    timer_on("DFMP2 cuEST MO Deriv Ints");
-
     double* G_jk = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &G_jk, sizeof(double) * (size_t)natom * 3));
-    // eq. (174)
-    mo_ints_jk->compute_3c_derivative({(uint64_t)nmo}, {(uint64_t)nmo}, d_C, d_C, gamma3_jk, G_jk);
 
-    CHECK_CUDA(cudaFree(gamma3_jk));
+    if (!mo_ints_jk->integral_direct()) {
+        // eq. (190), (204) through the SCF J/K derivative, without the naux * nmo^2 MO integrals
+        timer_on("DFMP2 cuEST JK Deriv Ints");
 
-    timer_off("DFMP2 cuEST MO Deriv Ints");
+        cuest_common::print_memory_header();
+        form_separable_gradient_cuest(mo_ints_jk, d_C, P_mo, G_jk);
+
+        CHECK_CUDA(cudaFree(P_mo));
+        CHECK_CUDA(cudaFree(scratch_mo));
+
+        timer_off("DFMP2 cuEST JK Deriv Ints");
+    } else {
+        // An integral-direct plan has no exchange gradient, so contract the three-center TPDM instead
+        timer_on("DFMP2 cuEST MO Ints");
+
+        cuest_common::print_memory_header();
+        cuest_common::print_memory_row("B (JK)", sizeof(double) * naux_jk * nmo * nmo, 0);
+
+        double* B_jk = nullptr;
+        CHECK_CUDA(cudaMalloc((void**) &B_jk, sizeof(double) * naux_jk * nmo * nmo));
+        mo_ints_jk->compute_3c_ints({(uint64_t)nmo}, {(uint64_t)nmo}, d_C, d_C, B_jk);
+
+        timer_off("DFMP2 cuEST MO Ints");
+
+        timer_on("DFMP2 cuEST Gamma3");
+
+        double* P_hf_mo = nullptr;
+        CHECK_CUDA(cudaMalloc((void**) &P_hf_mo, sizeof(double) * (size_t)nmo * nmo));
+        CHECK_CUDA(cudaMemset(P_hf_mo, 0, sizeof(double) * (size_t)nmo * nmo));
+        set_diagonal(nocc, nmo, 2.0, P_hf_mo, stream_handle);
+
+        double* P_total_mo = nullptr;
+        CHECK_CUDA(cudaMalloc((void**) &P_total_mo, sizeof(double) * (size_t)nmo * nmo));
+        C_DCOPY_CUBLAS(cublas_handle, nmo * nmo, P_mo, 1, P_total_mo, 1);
+        C_DAXPY_CUBLAS(cublas_handle, nmo * nmo, 0.5, P_hf_mo, 1, P_total_mo, 1);
+
+        // eq. (174); B_jk is overwritten with gamma3
+        form_gamma3_separable_cuest(B_jk, P_total_mo, P_hf_mo, naux_jk);
+        double* gamma3_jk = B_jk;
+
+        CHECK_CUDA(cudaFree(P_hf_mo));
+        CHECK_CUDA(cudaFree(P_total_mo));
+        CHECK_CUDA(cudaFree(P_mo));
+        CHECK_CUDA(cudaFree(scratch_mo));
+
+        timer_off("DFMP2 cuEST Gamma3");
+
+        // => Contract every piece with the derivative integrals <= //
+
+        timer_on("DFMP2 cuEST MO Deriv Ints");
+
+        // eq. (174)
+        mo_ints_jk->compute_3c_derivative({(uint64_t)nmo}, {(uint64_t)nmo}, d_C, d_C, gamma3_jk, G_jk);
+
+        CHECK_CUDA(cudaFree(gamma3_jk));
+
+        timer_off("DFMP2 cuEST MO Deriv Ints");
+    }
 
     timer_on("DFMP2 cuEST 1e Deriv Ints");
 
@@ -2398,6 +2413,146 @@ void RDFMP2::form_gamma3_separable_cuest(double* B, const double* P1, const doub
     CHECK_CUDA(cudaFree(g2));
     CHECK_CUDA(cudaFree(scratch));
     CHECK_CUDA(cudaFree(block));
+}
+void RDFMP2::form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C,
+                                           const double* P_mo, double* G) {
+    // The separable and reference TPDMs (Aikens 190, 204) combine to
+    //     Gamma = P1_mn P2_ls - 1/2 P1_ml P2_ns,   P1 = P + 1/2 P_SCF,   P2 = P_SCF,
+    // so their gradient is T = J^x[P1, P2] - 1/2 K^x[P1, P2], with
+    //     J^x[X, Y] = sum X_mn (mn|ls)^x Y_ls,   K^x[X, Y] = sum X_mn (ml|ns)^x Y_ls.
+    // cuestDFSymmetricDerivativeCompute only takes a density with itself, J^x[D, D] and K^x[D(n), D(n)] for
+    // D(n) = L(n)^T L(n), so the cross terms are rewritten with
+    //     J^x[X, Y] = 1/4 (J^x[X + Y] - J^x[X - Y]),   K^x[X, Y] = 1/2 (K^x[X + Y] - K^x[X] - K^x[Y]).
+    // P2 = L_occ^T L_occ with L_occ = sqrt(2) C_occ. P1 is indefinite, so it is split by the sign of its eigenvalues,
+    // P1 = L_pos^T L_pos - L_neg^T L_neg, and the K^x[P2] terms cancel between the two halves:
+    //     T = 1/4 J^x[P1 + P2] - 1/4 (K^x[P1_pos + P2] + K^x[P1_neg])
+    //       - 1/4 J^x[P1 - P2] + 1/4 (K^x[P1_pos] + K^x[P1_neg + P2]),
+    // where stacking the rows of two factors, [L_X; L_Y], factors X + Y. One call takes one exchange scale for all of
+    // its blocks, so the exchange terms are grouped by sign into two calls.
+    // This replaces compute_3c_ints + form_gamma3_separable_cuest + compute_3c_derivative, which hold naux * nmo^2.
+    int nocc = Cfocc_->colspi()[0] + Caocc_->colspi()[0];
+    int nmo = nocc + Cavir_->colspi()[0] + Cfvir_->colspi()[0];
+    int nao = basisset_->nbf();
+    int natom = molecule_->natom();
+    double tolerance = options_.get_double("DFMP2_P2_TOLERANCE");
+
+    // P1 = sym(P) + 1/2 P_SCF in the MO basis, and 1/2 P_SCF is 1 on the occupied diagonal
+    double* P1 = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &P1, sizeof(double) * (size_t)nmo * nmo));
+    symmetrize(nmo, 0.5, P_mo, P1);
+    double* half_P_hf = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &half_P_hf, sizeof(double) * (size_t)nmo * nmo));
+    CHECK_CUDA(cudaMemset(half_P_hf, 0, sizeof(double) * (size_t)nmo * nmo));
+    set_diagonal(nocc, nmo, 1.0, half_P_hf, stream_handle);
+    C_DAXPY_CUBLAS(cublas_handle, nmo * nmo, 1.0, half_P_hf, 1, P1, 1);
+    CHECK_CUDA(cudaFree(half_P_hf));
+
+    // D_plus / D_minus = C^T P1 C +/- P_SCF, with P_SCF = 2 C_occ^T C_occ
+    double* D_plus = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &D_plus, sizeof(double) * (size_t)nao * nao));
+    double* D_minus = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &D_minus, sizeof(double) * (size_t)nao * nao));
+    mo_to_ao(nmo, nao, d_C, P1, D_plus);
+    CHECK_CUDA(cudaMemcpy(D_minus, D_plus, sizeof(double) * (size_t)nao * nao, cudaMemcpyDeviceToDevice));
+    C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, 2.0, d_C, 0, nao, d_C, 0, nao, 1.0, D_plus, nao);
+    C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, -2.0, d_C, 0, nao, d_C, 0, nao, 1.0, D_minus, nao);
+
+    // P1 = V diag(lambda) V^T, overwriting P1 with the eigenvectors (as in form_veff_cuest)
+    double* evals = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &evals, sizeof(double) * nmo));
+    int* info = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &info, sizeof(int)));
+    int lwork = 0;
+    if (cusolverDnDsyevd_bufferSize(cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, nmo, P1, nmo,
+                                    evals, &lwork) != CUSOLVER_STATUS_SUCCESS) {
+        throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd_bufferSize failed.");
+    }
+    double* work = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &work, sizeof(double) * lwork));
+    if (cusolverDnDsyevd(cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, nmo, P1, nmo, evals, work,
+                         lwork, info) != CUSOLVER_STATUS_SUCCESS) {
+        throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd failed.");
+    }
+    int info_h = 0;
+    CHECK_CUDA(cudaMemcpy(&info_h, info, sizeof(int), cudaMemcpyDeviceToHost));
+    if (info_h != 0) {
+        throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd did not converge.");
+    }
+    CHECK_CUDA(cudaFree(info));
+    CHECK_CUDA(cudaFree(work));
+
+    // Ascending eigenvalues: kept negatives are [0, lo), discarded (|lambda| < tolerance) [lo, hi), kept positives
+    // [hi, nmo). Row k of P1 is v_k (see form_veff_cuest), so the factor rows are sqrt|lambda_k| v_k^T C.
+    std::vector<double> evals_h(nmo);
+    CHECK_CUDA(cudaMemcpy(evals_h.data(), evals, sizeof(double) * nmo, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaFree(evals));
+    int lo = 0;
+    while (lo < nmo && evals_h[lo] < 0.0 && std::fabs(evals_h[lo]) >= tolerance) lo++;
+    int hi = lo;
+    while (hi < nmo && std::fabs(evals_h[hi]) < tolerance) hi++;
+    int nneg = lo;
+    int npos = nmo - hi;
+
+    std::vector<double> sqrt_abs(nmo);
+    for (int k = 0; k < nmo; k++) sqrt_abs[k] = std::sqrt(std::fabs(evals_h[k]));
+    double* d_sqrt_abs = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &d_sqrt_abs, sizeof(double) * nmo));
+    CHECK_CUDA(cudaMemcpy(d_sqrt_abs, sqrt_abs.data(), sizeof(double) * nmo, cudaMemcpyHostToDevice));
+
+    // L_pos, L_neg, L_occ as rows [n, nao]
+    size_t nfac = (size_t)npos + nneg + nocc;
+    double* L = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &L, sizeof(double) * nfac * nao));
+    double* L_pos = L;
+    double* L_neg = L_pos + (size_t)npos * nao;
+    double* L_occ = L_neg + (size_t)nneg * nao;
+    if (npos > 0) {
+        C_DGEMM_CUBLAS(cublas_handle, false, false, npos, nao, nmo, 1.0, P1, hi * nmo, nmo, d_C, 0, nao, 0.0,
+                       L_pos, nao);
+        scale_rows(npos, nao, d_sqrt_abs + hi, L_pos, stream_handle);
+    }
+    if (nneg > 0) {
+        C_DGEMM_CUBLAS(cublas_handle, false, false, nneg, nao, nmo, 1.0, P1, 0, nmo, d_C, 0, nao, 0.0, L_neg, nao);
+        scale_rows(nneg, nao, d_sqrt_abs, L_neg, stream_handle);
+    }
+    CHECK_CUDA(cudaMemcpy(L_occ, d_C, sizeof(double) * (size_t)nocc * nao, cudaMemcpyDeviceToDevice));
+    C_DSCAL_CUBLAS(cublas_handle, nocc * nao, std::sqrt(2.0), L_occ, 1);
+
+    CHECK_CUDA(cudaFree(P1));
+    CHECK_CUDA(cudaFree(d_sqrt_abs));
+
+    // Call 1 blocks [L_pos; L_occ], [L_neg]. Call 2 blocks [L_pos], [L_neg; L_occ], which is L as stored.
+    double* L1 = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &L1, sizeof(double) * nfac * nao));
+    CHECK_CUDA(cudaMemcpy(L1, L_pos, sizeof(double) * (size_t)npos * nao, cudaMemcpyDeviceToDevice));
+    CHECK_CUDA(cudaMemcpy(L1 + (size_t)npos * nao, L_occ, sizeof(double) * (size_t)nocc * nao,
+                          cudaMemcpyDeviceToDevice));
+    CHECK_CUDA(cudaMemcpy(L1 + (size_t)(npos + nocc) * nao, L_neg, sizeof(double) * (size_t)nneg * nao,
+                          cudaMemcpyDeviceToDevice));
+
+    // cuEST rejects empty blocks, and an empty factor contributes nothing
+    std::vector<uint64_t> blocks1 = {(uint64_t)(npos + nocc)};
+    if (nneg > 0) blocks1.push_back((uint64_t)nneg);
+    std::vector<uint64_t> blocks2;
+    if (npos > 0) blocks2.push_back((uint64_t)npos);
+    blocks2.push_back((uint64_t)(nneg + nocc));
+
+    double* G1 = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &G1, sizeof(double) * (size_t)natom * 3));
+
+    // RECOMPUTE avoids extra allocations and leaves the plan usable for the second call; OVERWRITE avoids them too but
+    // leaves the plan unusable, so it is only for the last use of the JK plan.
+    jk_ints->compute_jk_derivative(0.25, D_plus, -0.25, blocks1, L1,
+                                   CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_RECOMPUTE, G1);
+    jk_ints->compute_jk_derivative(-0.25, D_minus, 0.25, blocks2, L,
+                                   CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_OVERWRITE, G);
+    C_DAXPY_CUBLAS(cublas_handle, natom * 3, 1.0, G1, 1, G, 1);
+
+    CHECK_CUDA(cudaFree(G1));
+    CHECK_CUDA(cudaFree(L1));
+    CHECK_CUDA(cudaFree(L));
+    CHECK_CUDA(cudaFree(D_plus));
+    CHECK_CUDA(cudaFree(D_minus));
 }
 void RDFMP2::store_opdm_cuest(const double* d_P_mo, bool relaxed) {
     int nocc = Cfocc_->colspi()[0] + Caocc_->colspi()[0];

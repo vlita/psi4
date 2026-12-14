@@ -30,6 +30,8 @@
 
 #ifdef USING_cuEST
 
+#include <algorithm>
+
 #include <cuda_runtime.h>
 
 #include "psi4/libfock/cuESTCommon.h"
@@ -304,6 +306,74 @@ void cuESTMOInts::compute_3c_derivative(const std::vector<uint64_t>& nleft, cons
 
     cuest_common::freeWorkspace(temporaryWorkspace);
     CHECK_CUEST(cuestParametersDestroy(CUEST_DFMOINTEGRALSDERIVATIVECOMPUTE_PARAMETERS, params));
+}
+
+void cuESTMOInts::compute_jk_derivative(double density_scale, const double* d_D, double coefficient_scale,
+                                        const std::vector<uint64_t>& nvec, const double* d_L,
+                                        cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy, double* d_grad) {
+    if (integral_direct() && coefficient_scale != 0.0) {
+        throw PSIEXCEPTION("cuESTMOInts::compute_jk_derivative: the exchange gradient needs cached 3-index integrals; "
+                           "it is not available with CUEST_INTS_DIRECT.");
+    }
+    for (uint64_t n : nvec) {
+        if (n == 0) throw PSIEXCEPTION("cuESTMOInts::compute_jk_derivative: empty coefficient block.");
+    }
+
+    cuestDFSymmetricDerivativeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
+    CHECK_CUEST(cuestParametersConfigure(
+        CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS,
+        params,
+        CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS_MEMORY_POLICY,
+        &policy,
+        sizeof(policy)));
+
+    // internal scratch for certain intermediates, 2 GB is the documented default.
+    // this does not limit total (on device) memory usage
+    cuestWorkspaceDescriptor_t variableBufferSize;
+    variableBufferSize.hostBufferSizeInBytes = 0;
+    variableBufferSize.deviceBufferSizeInBytes = 2000000000;
+
+    const uint64_t num_matrices = nvec.size();
+
+    // Sized as in scfgrad/jk_grad.cc (query_df_derivative_workspace): the combined query has been short of what
+    // Compute needs, so take the larger of it and the separate Coulomb + exchange queries.
+    cuestWorkspaceDescriptor_t combined{}, coulomb{}, exchange{};
+    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
+        cuest_handle, cuest_df_plan_, params, &variableBufferSize, &combined,
+        density_scale, d_D, coefficient_scale, num_matrices, nvec.data(), d_L, d_grad));
+    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
+        cuest_handle, cuest_df_plan_, params, &variableBufferSize, &coulomb,
+        density_scale, d_D, 0.0, num_matrices, nvec.data(), d_L, d_grad));
+    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
+        cuest_handle, cuest_df_plan_, params, &variableBufferSize, &exchange,
+        0.0, d_D, coefficient_scale, num_matrices, nvec.data(), d_L, d_grad));
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor = combined;
+    temporaryWorkspaceDescriptor.hostBufferSizeInBytes =
+        std::max(combined.hostBufferSizeInBytes, coulomb.hostBufferSizeInBytes + exchange.hostBufferSizeInBytes);
+    temporaryWorkspaceDescriptor.deviceBufferSizeInBytes =
+        std::max(combined.deviceBufferSizeInBytes, coulomb.deviceBufferSizeInBytes + exchange.deviceBufferSizeInBytes);
+
+    cuest_common::print_memory_row("JK derivative", 0, temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
+
+    cuestWorkspace_t* temporaryWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
+
+    CHECK_CUEST(cuestDFSymmetricDerivativeCompute(
+        cuest_handle,
+        cuest_df_plan_,
+        params,
+        &variableBufferSize,
+        temporaryWorkspace,
+        density_scale,
+        d_D,
+        coefficient_scale,
+        num_matrices,
+        nvec.data(),
+        d_L,
+        d_grad));
+
+    cuest_common::freeWorkspace(temporaryWorkspace);
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, params));
 }
 
 void cuESTMOInts::compute_J(const double* d_D, double* d_J) {

@@ -107,6 +107,26 @@ class cuESTMOInts {
     void compute_3c_derivative(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright,
                                const double* d_Cleft, const double* d_Cright, const double* d_tpdm, double* d_grad);
 
+    /// True if the DF plan was built integral-direct (CUEST_INTS_DIRECT); such a plan has no exchange gradient.
+    bool integral_direct() const { return integral_direct_ != 0; }
+
+    /**
+     * Nuclear gradient of the symmetric DF J/K energy (cuestDFSymmetricDerivativeCompute),
+     *     E = s_D sum D_mn (mn|ls) D_ls + s_C sum_n sum (ml|ns) D(n)_mn D(n)_ls,   D(n) = L(n)^T L(n),
+     * with the plan's exchange fraction (default 1) folded into the exchange term.
+     *
+     * d_D:       DEVICE symmetric AO density [nbf, nbf].
+     * nvec:      number of rows of each coefficient block L(n).
+     * d_L:       DEVICE coefficient blocks [sum_n nvec[n], nbf], concatenated.
+     * policy:    cuEST memory policy. OVERWRITE leaves the DF plan unusable, so it is only for the last call.
+     * d_grad:    DEVICE buffer of natom * 3 doubles, overwritten (not accumulated).
+     *
+     * Exchange requires a plan with cached 3-index integrals; an integral-direct plan throws here.
+     */
+    void compute_jk_derivative(double density_scale, const double* d_D, double coefficient_scale,
+                               const std::vector<uint64_t>& nvec, const double* d_L,
+                               cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy, double* d_grad);
+
     /// J(D) for a DEVICE symmetric AO density [nbf, nbf]; d_J is overwritten.
     void compute_J(const double* d_D, double* d_J);
 
