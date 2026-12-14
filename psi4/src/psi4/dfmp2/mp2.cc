@@ -2418,8 +2418,6 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk, bool 
     const size_t d = sizeof(double);
 
     std::vector<std::pair<std::string, size_t>> steps;
-    // Steps from here on would shrink in integral-direct mode; the J/K steps would not, as they are always cached
-    size_t first_tpdm = jk ? (size_t)-1 : 0;
 
     if (!jk) {
         size_t naux = ribasis_->nbf();
@@ -2471,7 +2469,6 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk, bool 
         }
 
         if (tpdm && !options_.get_bool("ONEPDM")) {
-            first_tpdm = steps.size();
             // the seven AO matrices left once veff is released; already allocated if this plan was built after them
             size_t ao = response ? 7 * nao * nao : 0;
             size_t B = naux * nmo * nmo;
@@ -2512,9 +2509,7 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk, bool 
                  "DFMP2: the cuEST gradient will not fit in device memory. The %s step \"%s\" needs %.3f GiB on top "
                  "of the %s plan, and %.3f GiB is usable.%s",
                  fit, worst->first.c_str(), worst->second / gib, direct ? "integral-direct" : "cached", usable / gib,
-                 (!direct && (size_t)(worst - steps.data()) >= first_tpdm)
-                     ? " Try integral-direct mode (set cuest_ints_direct true)."
-                     : "");
+                 options_.get_bool("CUEST_INTS_DIRECT") ? "" : " Try integral-direct mode (set cuest_ints_direct true).");
         throw PSIEXCEPTION(msg);
     }
 }
