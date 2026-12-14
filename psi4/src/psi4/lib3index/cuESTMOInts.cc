@@ -30,8 +30,6 @@
 
 #ifdef USING_cuEST
 
-#include <algorithm>
-
 #include <cuda_runtime.h>
 
 #include "psi4/libfock/cuESTCommon.h"
@@ -47,18 +45,10 @@
 namespace psi {
 
 cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options)
-    : cuESTMOInts(primary, auxiliary, options, options.get_bool("CUEST_INTS_DIRECT"), true) {}
-
-cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
-                         bool integral_direct)
-    : cuESTMOInts(primary, auxiliary, options, integral_direct, true) {}
-
-cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
-                         bool integral_direct, bool build_plan)
     : primary_(primary), 
       auxiliary_(auxiliary), 
       pq_threshold_(1.0E-14), 
-      integral_direct_(integral_direct)
+      integral_direct_(false)
 {
     if (!primary_ || !auxiliary_) {
         throw PSIEXCEPTION("cuESTMOInts: primary and auxiliary basis sets must be non-null.");
@@ -68,14 +58,8 @@ cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<Basi
     }
     
     pq_threshold_ = options.get_double("INTS_TOLERANCE");
-    common_init(build_plan);
-}
-
-cuESTMOInts::WorkspaceBytes cuESTMOInts::query_df_plan(std::shared_ptr<BasisSet> primary,
-                                                       std::shared_ptr<BasisSet> auxiliary, Options& options,
-                                                       bool integral_direct) {
-    cuESTMOInts probe(primary, auxiliary, options, integral_direct, false);
-    return probe.plan_bytes();
+    integral_direct_ = options.get_bool("CUEST_INTS_DIRECT"); 
+    common_init();
 }
 
 cuESTMOInts::~cuESTMOInts() {
@@ -105,7 +89,7 @@ cuESTMOInts::~cuESTMOInts() {
     }
 }
 
-void cuESTMOInts::common_init(bool build_plan) {
+void cuESTMOInts::common_init() {
     // basis handles
     cuest_primary_basis_ = primary_->cuest_basis();
     cuest_auxiliary_basis_ = auxiliary_->cuest_basis();
@@ -133,12 +117,8 @@ void cuESTMOInts::common_init(bool build_plan) {
         &temporaryWorkspaceDescriptor,
         nullptr));
 
-    if (build_plan) {
-        cuest_common::print_memory_row("AO pair list", persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
-                                       temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
-    }
-    size_t pair_list_persistent_bytes = persistentWorkspaceDescriptor.deviceBufferSizeInBytes;
-    size_t pair_list_temporary_bytes = temporaryWorkspaceDescriptor.deviceBufferSizeInBytes;
+    cuest_common::print_memory_row("AO pair list", persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
+                                   temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
 
     cuest_pair_list_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
     cuestWorkspace_t* temporaryPairListWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
@@ -181,14 +161,6 @@ void cuESTMOInts::common_init(bool build_plan) {
         &persistentWorkspaceDescriptor,
         &temporaryWorkspaceDescriptor,
         nullptr));
-
-    plan_persistent_bytes_ = pair_list_persistent_bytes + persistentWorkspaceDescriptor.deviceBufferSizeInBytes;
-    plan_temporary_bytes_ = std::max(pair_list_temporary_bytes, temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
-
-    if (!build_plan) {
-        CHECK_CUEST(cuestParametersDestroy(CUEST_DFINTPLAN_PARAMETERS, dfint_params));
-        return;
-    }
 
     cuest_common::print_memory_row("DF plan", persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
                                    temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);

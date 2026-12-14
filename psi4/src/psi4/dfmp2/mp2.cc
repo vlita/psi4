@@ -1443,7 +1443,8 @@ void RDFMP2::form_gradient_cuest() {
     // included: the amplitudes only use the active virtuals, but the Lagrangian needs the rest (Aikens 159, 182).
     timer_on("DFMP2 cuEST MO Ints");
 
-    auto mo_ints_ri = build_gradient_mo_ints_cuest(ribasis_, false);
+    auto mo_ints_ri = std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_);
+    check_gradient_memory_cuest(*mo_ints_ri, false);
 
     size_t B_ri_size = naux_ri * ((size_t)nocc * nocc + (size_t)nocc * nvir + (size_t)nvir * nvir);
     cuest_common::print_memory_row("B_oo, B_ov, B_vv", sizeof(double) * B_ri_size,
@@ -1615,7 +1616,8 @@ void RDFMP2::form_gradient_cuest() {
     }
 
     // From here on, the J/K builds and the separable TPDM use the SCF's own fitting basis
-    auto mo_ints_jk = build_gradient_mo_ints_cuest(jkbasis, true);
+    auto mo_ints_jk = std::make_shared<cuESTMOInts>(basisset_, jkbasis, options_);
+    check_gradient_memory_cuest(*mo_ints_jk, true);
 
     double* half_L_ai = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &half_L_ai, sizeof(double) * (size_t)nvir * nocc));
@@ -2400,7 +2402,7 @@ void RDFMP2::form_gamma3_separable_cuest(double* B, const double* P1, const doub
     CHECK_CUDA(cudaFree(scratch));
     CHECK_CUDA(cudaFree(block));
 }
-size_t RDFMP2::estimate_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
+void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
     // Each leg's peak is the sum of the buffers live at its worst point, as allocated in form_gradient_cuest and
     // the helpers it calls, plus cuEST's temporary workspace from its own workspace queries. Only buffers allocated
     // after the plan count: everything allocated before it (the plan included) is already out of cudaMemGetInfo's
@@ -2470,73 +2472,37 @@ size_t RDFMP2::estimate_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) 
         }
     }
 
-    size_t peak = 0;
-    outfile->Printf("    %-20s %12s\n", "Leg", "Peak");
-    outfile->Printf("    %-20s %12s\n", "--------------------", "----------");
-    for (const auto& leg : legs) {
-        outfile->Printf("    %-20s %12.3f\n", leg.first.c_str(), leg.second / cuest_common::bytes_per_gib);
-        peak = std::max(peak, leg.second);
-    }
-    return peak;
-}
-std::shared_ptr<cuESTMOInts> RDFMP2::build_gradient_mo_ints_cuest(std::shared_ptr<BasisSet> auxiliary, bool jk) {
-    // Leave room for what the estimate does not see: cuBLAS / cuSOLVER workspaces, the one-electron plan, the small
+    // Leave room for what the estimate does not see: cuBLAS / cuSOLVER workspaces, the one-electron plan, small
     // per-call buffers, and allocator fragmentation
     const double usable_fraction = 0.95;
-    const char* fit = jk ? "JK" : "RI";
-
     const double gib = cuest_common::bytes_per_gib;
+    size_t free_bytes = 0, total_bytes = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
+    size_t usable = (size_t)(usable_fraction * free_bytes);
 
-    auto free_bytes = []() {
-        size_t free_b = 0, total_b = 0;
-        CHECK_CUDA(cudaMemGetInfo(&free_b, &total_b));
-        return free_b;
-    };
+    const char* fit = jk ? "JK" : "RI";
+    bool direct = ints.integral_direct();
 
-    // Cached 3-index integrals first, then integral-direct. CUEST_INTS_DIRECT forces direct.
-    std::vector<bool> modes = {false, true};
-    if (options_.get_bool("CUEST_INTS_DIRECT")) modes = {true};
-
-    std::string report;
-    for (bool direct : modes) {
-        const char* mode = direct ? "integral-direct" : "cached";
-
-        size_t free_before = free_bytes();
-        auto plan = cuESTMOInts::query_df_plan(basisset_, auxiliary, options_, direct);
-        size_t plan_peak = plan.persistent + plan.temporary;
-
-        outfile->Printf("\n  ==> cuEST %s Gradient Memory, %s [GiB] <==\n\n", fit, mode);
-        outfile->Printf("    Free:              %12.3f\n", free_before / gib);
-        outfile->Printf("    Plan persistent:   %12.3f\n", plan.persistent / gib);
-        outfile->Printf("    Plan temporary:    %12.3f\n\n", plan.temporary / gib);
-
-        char line[256];
-        if (plan_peak > usable_fraction * free_before) {
-            snprintf(line, sizeof(line), "  %s %s: plan needs %.3f GiB, %.3f GiB usable\n", fit, mode,
-                     plan_peak / gib, usable_fraction * free_before / gib);
-            outfile->Printf("%s", line);
-            report += line;
-            continue;
-        }
-
-        auto ints = std::make_shared<cuESTMOInts>(basisset_, auxiliary, options_, direct);
-
-        size_t free_after = free_bytes();
-        size_t peak = estimate_gradient_memory_cuest(*ints, jk);
-
-        if (peak <= usable_fraction * free_after) {
-            outfile->Printf("\n  Using %s %s integrals: peak %.3f GiB, %.3f GiB usable.\n\n", mode, fit,
-                            peak / gib, usable_fraction * free_after / gib);
-            return ints;
-        }
-
-        snprintf(line, sizeof(line), "  %s %s: legs need %.3f GiB, %.3f GiB usable\n", fit, mode,
-                 peak / gib, usable_fraction * free_after / gib);
-        outfile->Printf("\n%s", line);
-        report += line;
+    outfile->Printf("\n  ==> cuEST %s Gradient Memory, %s [GiB] <==\n\n", fit, direct ? "integral-direct" : "cached");
+    outfile->Printf("    Usable: %.3f\n\n", usable / gib);
+    outfile->Printf("    %-20s %12s\n", "Leg", "Peak");
+    outfile->Printf("    %-20s %12s\n", "--------------------", "----------");
+    const std::pair<std::string, size_t>* worst = nullptr;
+    for (const auto& leg : legs) {
+        outfile->Printf("    %-20s %12.3f%s\n", leg.first.c_str(), leg.second / gib, leg.second > usable ? "  *" : "");
+        if (!worst || leg.second > worst->second) worst = &leg;
     }
+    outfile->Printf("\n");
 
-    throw PSIEXCEPTION(std::string("DFMP2: the cuEST gradient does not fit in device memory.\n") + report);
+    if (worst && worst->second > usable) {
+        char msg[512];
+        snprintf(msg, sizeof(msg),
+                 "DFMP2: the cuEST gradient will not fit in device memory. The %s step \"%s\" needs %.3f GiB on top "
+                 "of the %s plan, and %.3f GiB is usable.%s",
+                 fit, worst->first.c_str(), worst->second / gib, direct ? "integral-direct" : "cached", usable / gib,
+                 direct ? "" : " Try integral-direct mode (set cuest_ints_direct true).");
+        throw PSIEXCEPTION(msg);
+    }
 }
 void RDFMP2::store_opdm_cuest(const double* d_P_mo, bool relaxed) {
     int nocc = Cfocc_->colspi()[0] + Caocc_->colspi()[0];

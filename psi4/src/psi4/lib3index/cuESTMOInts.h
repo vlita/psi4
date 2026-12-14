@@ -75,47 +75,23 @@ class cuESTMOInts {
     cuestOEIntPlan_t cuest_oe_plan_ = nullptr;
     cuestWorkspace_t* cuest_oeint_plan_ws_ptr_ = nullptr;
 
-    // Device bytes of the pair list + DF plan, filled by common_init whether or not the plan is built
-    size_t plan_persistent_bytes_ = 0;
-    size_t plan_temporary_bytes_ = 0;
-
-    // build_plan = false stops after the plan's workspace query, which is all query_df_plan needs
-    cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
-                bool integral_direct, bool build_plan);
-
-    void common_init(bool build_plan);
+    void common_init();
     void build_oe_plan();
 
    public:
-    /// Device bytes held for the object's lifetime (persistent) and only while it is built (temporary)
-    struct WorkspaceBytes {
-        size_t persistent = 0;
-        size_t temporary = 0;
-    };
-
-    /// Integral-direct or not as set by CUEST_INTS_DIRECT
     cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options);
-    /// Integral-direct or not as given, overriding CUEST_INTS_DIRECT
-    cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
-                bool integral_direct);
     ~cuESTMOInts();
 
-    /// Device memory the pair list and DF plan would take, without building the plan (the pair list is built and
-    /// released, which is small).
-    static WorkspaceBytes query_df_plan(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary,
-                                        Options& options, bool integral_direct);
+    cuESTMOInts(const cuESTMOInts&) = delete;
+    cuESTMOInts& operator=(const cuESTMOInts&) = delete;
 
     bool integral_direct() const { return integral_direct_ != 0; }
-    WorkspaceBytes plan_bytes() const { return {plan_persistent_bytes_, plan_temporary_bytes_}; }
 
     /// Temporary device bytes the matching compute_* call would allocate, from cuEST's workspace queries (no compute)
     size_t query_3c_ints(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright) const;
     size_t query_3c_derivative(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright) const;
     size_t query_J() const;
     size_t query_K_nonsymmetric(uint64_t nvec) const;
-
-    cuESTMOInts(const cuESTMOInts&) = delete;
-    cuESTMOInts& operator=(const cuESTMOInts&) = delete;
 
     /**
      * Fitted 3-index MO integrals B(Q|lr) = sum_mn B(Q|mn) C_ml C_nr for each (left, right) pair.
