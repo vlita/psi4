@@ -93,6 +93,9 @@ class cuESTMOInts {
     size_t query_3c_derivative(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright) const;
     size_t query_J() const;
     size_t query_K_nonsymmetric(uint64_t nvec) const;
+    /// as compute_jk_derivative, with the same scales, block sizes and memory policy
+    size_t query_jk_derivative(double density_scale, double coefficient_scale, const std::vector<uint64_t>& nvec,
+                               cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy) const;
 
     /**
      * Fitted 3-index MO integrals B(Q|lr) = sum_mn B(Q|mn) C_ml C_nr for each (left, right) pair.

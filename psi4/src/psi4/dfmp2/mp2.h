@@ -183,8 +183,6 @@ class RDFMP2 : public DFMP2 {
     // orbital Hessian applied as in CPHFRHamiltonian::product
     void solve_z_vector_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* d_eps,
                               const double* minus_L_ai, double* P_ai);
-    // Overwrite B[A,pq] with the separable three-center TPDM of densities P1 and P2 (Aikens 174)
-    void form_gamma3_separable_cuest(double* B, const double* P1, const double* P2, size_t naux);
     // Gradient of the separable + reference TPDM (Aikens 190, 204) from the SCF J/K derivative routine, without
     // forming the MO three-center integrals; needs a plan with cached integrals. G [natom, 3] is overwritten.
     void form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* P_mo,

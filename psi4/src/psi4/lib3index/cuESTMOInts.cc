@@ -298,6 +298,66 @@ void cuESTMOInts::compute_3c_derivative(const std::vector<uint64_t>& nleft, cons
     CHECK_CUEST(cuestParametersDestroy(CUEST_DFMOINTEGRALSDERIVATIVECOMPUTE_PARAMETERS, params));
 }
 
+namespace {
+// Sized as in scfgrad/jk_grad.cc (query_df_derivative_workspace): the combined query has been short of what Compute
+// needs, so take the larger of it and the separate Coulomb + exchange queries. The buffer pointers may be null when
+// only the size is wanted.
+cuestWorkspaceDescriptor_t jk_derivative_workspace(cuestDFIntPlan_t plan,
+                                                   cuestDFSymmetricDerivativeComputeParameters_t params,
+                                                   const cuestWorkspaceDescriptor_t* variableBufferSize,
+                                                   double density_scale, const double* d_D, double coefficient_scale,
+                                                   const std::vector<uint64_t>& nvec, const double* d_L,
+                                                   double* d_grad) {
+    const uint64_t num_matrices = nvec.size();
+    cuestWorkspaceDescriptor_t combined{}, coulomb{}, exchange{};
+    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
+        cuest_handle, plan, params, variableBufferSize, &combined,
+        density_scale, d_D, coefficient_scale, num_matrices, nvec.data(), d_L, d_grad));
+    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
+        cuest_handle, plan, params, variableBufferSize, &coulomb,
+        density_scale, d_D, 0.0, num_matrices, nvec.data(), d_L, d_grad));
+    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
+        cuest_handle, plan, params, variableBufferSize, &exchange,
+        0.0, d_D, coefficient_scale, num_matrices, nvec.data(), d_L, d_grad));
+    cuestWorkspaceDescriptor_t workspace = combined;
+    workspace.hostBufferSizeInBytes =
+        std::max(combined.hostBufferSizeInBytes, coulomb.hostBufferSizeInBytes + exchange.hostBufferSizeInBytes);
+    workspace.deviceBufferSizeInBytes =
+        std::max(combined.deviceBufferSizeInBytes, coulomb.deviceBufferSizeInBytes + exchange.deviceBufferSizeInBytes);
+    return workspace;
+}
+
+cuestDFSymmetricDerivativeComputeParameters_t jk_derivative_parameters(
+    cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy) {
+    cuestDFSymmetricDerivativeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
+    CHECK_CUEST(cuestParametersConfigure(
+        CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS,
+        params,
+        CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS_MEMORY_POLICY,
+        &policy,
+        sizeof(policy)));
+    return params;
+}
+}  // namespace
+
+size_t cuESTMOInts::query_jk_derivative(double density_scale, double coefficient_scale,
+                                        const std::vector<uint64_t>& nvec,
+                                        cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy) const {
+    cuestDFSymmetricDerivativeComputeParameters_t params = jk_derivative_parameters(policy);
+
+    // same variable buffer as compute_jk_derivative
+    cuestWorkspaceDescriptor_t variableBufferSize;
+    variableBufferSize.hostBufferSizeInBytes = 0;
+    variableBufferSize.deviceBufferSizeInBytes = 2000000000;
+
+    cuestWorkspaceDescriptor_t workspace = jk_derivative_workspace(
+        cuest_df_plan_, params, &variableBufferSize, density_scale, nullptr, coefficient_scale, nvec, nullptr, nullptr);
+
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, params));
+    return workspace.deviceBufferSizeInBytes;
+}
+
 void cuESTMOInts::compute_jk_derivative(double density_scale, const double* d_D, double coefficient_scale,
                                         const std::vector<uint64_t>& nvec, const double* d_L,
                                         cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy, double* d_grad) {
@@ -309,14 +369,7 @@ void cuESTMOInts::compute_jk_derivative(double density_scale, const double* d_D,
         if (n == 0) throw PSIEXCEPTION("cuESTMOInts::compute_jk_derivative: empty coefficient block.");
     }
 
-    cuestDFSymmetricDerivativeComputeParameters_t params;
-    CHECK_CUEST(cuestParametersCreate(CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
-    CHECK_CUEST(cuestParametersConfigure(
-        CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS,
-        params,
-        CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS_MEMORY_POLICY,
-        &policy,
-        sizeof(policy)));
+    cuestDFSymmetricDerivativeComputeParameters_t params = jk_derivative_parameters(policy);
 
     // internal scratch for certain intermediates, 2 GB is the documented default.
     // this does not limit total (on device) memory usage
@@ -324,27 +377,8 @@ void cuESTMOInts::compute_jk_derivative(double density_scale, const double* d_D,
     variableBufferSize.hostBufferSizeInBytes = 0;
     variableBufferSize.deviceBufferSizeInBytes = 2000000000;
 
-    const uint64_t num_matrices = nvec.size();
-
-    // Sized as in scfgrad/jk_grad.cc (query_df_derivative_workspace): the combined query has been short of what
-    // Compute needs, so take the larger of it and the separate Coulomb + exchange queries.
-    cuestWorkspaceDescriptor_t combined{}, coulomb{}, exchange{};
-    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
-        cuest_handle, cuest_df_plan_, params, &variableBufferSize, &combined,
-        density_scale, d_D, coefficient_scale, num_matrices, nvec.data(), d_L, d_grad));
-    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
-        cuest_handle, cuest_df_plan_, params, &variableBufferSize, &coulomb,
-        density_scale, d_D, 0.0, num_matrices, nvec.data(), d_L, d_grad));
-    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
-        cuest_handle, cuest_df_plan_, params, &variableBufferSize, &exchange,
-        0.0, d_D, coefficient_scale, num_matrices, nvec.data(), d_L, d_grad));
-    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor = combined;
-    temporaryWorkspaceDescriptor.hostBufferSizeInBytes =
-        std::max(combined.hostBufferSizeInBytes, coulomb.hostBufferSizeInBytes + exchange.hostBufferSizeInBytes);
-    temporaryWorkspaceDescriptor.deviceBufferSizeInBytes =
-        std::max(combined.deviceBufferSizeInBytes, coulomb.deviceBufferSizeInBytes + exchange.deviceBufferSizeInBytes);
-
-    cuest_common::print_memory_row("JK derivative", 0, temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor = jk_derivative_workspace(
+        cuest_df_plan_, params, &variableBufferSize, density_scale, d_D, coefficient_scale, nvec, d_L, d_grad);
 
     cuestWorkspace_t* temporaryWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
 
@@ -357,7 +391,7 @@ void cuESTMOInts::compute_jk_derivative(double density_scale, const double* d_D,
         density_scale,
         d_D,
         coefficient_scale,
-        num_matrices,
+        nvec.size(),
         nvec.data(),
         d_L,
         d_grad));

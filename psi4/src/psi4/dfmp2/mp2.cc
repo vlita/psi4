@@ -1407,7 +1407,6 @@ void RDFMP2::form_gradient_cuest() {
 
     auto jkbasis = get_basisset("DF_BASIS_SCF");
     size_t naux_ri = ribasis_->nbf();
-    size_t naux_jk = jkbasis->nbf();
 
     // => MO coefficients and orbital energies <= //
 
@@ -1750,64 +1749,15 @@ void RDFMP2::form_gradient_cuest() {
     double* G_jk = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &G_jk, sizeof(double) * (size_t)natom * 3));
 
-    if (!mo_ints_jk->integral_direct()) {
-        // eq. (190), (204) through the SCF J/K derivative, without the naux * nmo^2 MO integrals
-        timer_on("DFMP2 cuEST JK Deriv Ints");
+    // eq. (190), (204) through the SCF J/K derivative, without the naux * nmo^2 MO integrals
+    timer_on("DFMP2 cuEST JK Deriv Ints");
 
-        cuest_common::print_memory_header();
-        form_separable_gradient_cuest(mo_ints_jk, d_C, P_mo, G_jk);
+    form_separable_gradient_cuest(mo_ints_jk, d_C, P_mo, G_jk);
 
-        CHECK_CUDA(cudaFree(P_mo));
-        CHECK_CUDA(cudaFree(scratch_mo));
+    CHECK_CUDA(cudaFree(P_mo));
+    CHECK_CUDA(cudaFree(scratch_mo));
 
-        timer_off("DFMP2 cuEST JK Deriv Ints");
-    } else {
-        // An integral-direct plan has no exchange gradient, so contract the three-center TPDM instead
-        timer_on("DFMP2 cuEST MO Ints");
-
-        cuest_common::print_memory_header();
-        cuest_common::print_memory_row("B (JK)", sizeof(double) * naux_jk * nmo * nmo, 0);
-
-        double* B_jk = nullptr;
-        CHECK_CUDA(cudaMalloc((void**) &B_jk, sizeof(double) * naux_jk * nmo * nmo));
-        mo_ints_jk->compute_3c_ints({(uint64_t)nmo}, {(uint64_t)nmo}, d_C, d_C, B_jk);
-
-        timer_off("DFMP2 cuEST MO Ints");
-
-        timer_on("DFMP2 cuEST Gamma3");
-
-        double* P_hf_mo = nullptr;
-        CHECK_CUDA(cudaMalloc((void**) &P_hf_mo, sizeof(double) * (size_t)nmo * nmo));
-        CHECK_CUDA(cudaMemset(P_hf_mo, 0, sizeof(double) * (size_t)nmo * nmo));
-        set_diagonal(nocc, nmo, 2.0, P_hf_mo, stream_handle);
-
-        double* P_total_mo = nullptr;
-        CHECK_CUDA(cudaMalloc((void**) &P_total_mo, sizeof(double) * (size_t)nmo * nmo));
-        C_DCOPY_CUBLAS(cublas_handle, nmo * nmo, P_mo, 1, P_total_mo, 1);
-        C_DAXPY_CUBLAS(cublas_handle, nmo * nmo, 0.5, P_hf_mo, 1, P_total_mo, 1);
-
-        // eq. (174); B_jk is overwritten with gamma3
-        form_gamma3_separable_cuest(B_jk, P_total_mo, P_hf_mo, naux_jk);
-        double* gamma3_jk = B_jk;
-
-        CHECK_CUDA(cudaFree(P_hf_mo));
-        CHECK_CUDA(cudaFree(P_total_mo));
-        CHECK_CUDA(cudaFree(P_mo));
-        CHECK_CUDA(cudaFree(scratch_mo));
-
-        timer_off("DFMP2 cuEST Gamma3");
-
-        // => Contract every piece with the derivative integrals <= //
-
-        timer_on("DFMP2 cuEST MO Deriv Ints");
-
-        // eq. (174)
-        mo_ints_jk->compute_3c_derivative({(uint64_t)nmo}, {(uint64_t)nmo}, d_C, d_C, gamma3_jk, G_jk);
-
-        CHECK_CUDA(cudaFree(gamma3_jk));
-
-        timer_off("DFMP2 cuEST MO Deriv Ints");
-    }
+    timer_off("DFMP2 cuEST JK Deriv Ints");
 
     timer_on("DFMP2 cuEST 1e Deriv Ints");
 
@@ -2358,55 +2308,6 @@ void RDFMP2::solve_z_vector_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const do
         throw PSIEXCEPTION("DFMP2: cuEST z-vector iterations did not converge.");
     }
 }
-void RDFMP2::form_gamma3_separable_cuest(double* B, const double* P1, const double* P2, size_t naux) {
-    // gamma3 = 1/2 dE/dB for the bilinear two-electron energy of densities P1 and P2,
-    //     E(P1,P2) = sum_A [ g1[A] g2[A] - 1/2 tr(P1 B[A] P2 B[A]) ],   g[A] = sum_pq P_pq B[A,pq]
-    //
-    // Written in place: B and gamma3 are the two largest tensors in the JK-fit basis and holding both would nearly
-    // double the memory requirements. The fitting charges read all of B, so they are formed first; after that block
-    // A depends only on B[A], so each block is assembled in a scratch buffer and written back once B[A] is spent.
-    int nmo = Cfocc_->colspi()[0] + Caocc_->colspi()[0] + Cavir_->colspi()[0] + Cfvir_->colspi()[0];
-    int nmo2 = nmo * nmo;
-
-    double* g1 = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &g1, sizeof(double) * naux));
-    double* g2 = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &g2, sizeof(double) * naux));
-    double* scratch = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &scratch, sizeof(double) * nmo2));
-    double* block = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &block, sizeof(double) * nmo2));
-
-    // eq. (174)
-    C_DGEMM_CUBLAS(cublas_handle, false, true, 1, naux, nmo2, 1.0, P1, 0, nmo2, B, 0, nmo2, 0.0, g1, naux);
-    // eq. (174)
-    C_DGEMM_CUBLAS(cublas_handle, false, true, 1, naux, nmo2, 1.0, P2, 0, nmo2, B, 0, nmo2, 0.0, g2, naux);
-
-    for (size_t A = 0; A < naux; A++) {
-        double* B_A = B + A * nmo2;
-
-        // eq. (174)
-        // exchange halves: block = -1/4 (P1 B[A] P2 + P2 B[A] P1)
-        C_DGEMM_CUBLAS(cublas_handle, false, false, nmo, nmo, nmo, 1.0, P1, 0, nmo, B_A, 0, nmo, 0.0, scratch, nmo);
-        C_DGEMM_CUBLAS(cublas_handle, false, false, nmo, nmo, nmo, -0.25, scratch, 0, nmo, P2, 0, nmo, 0.0, block, nmo);
-        C_DGEMM_CUBLAS(cublas_handle, false, false, nmo, nmo, nmo, 1.0, P2, 0, nmo, B_A, 0, nmo, 0.0, scratch, nmo);
-        C_DGEMM_CUBLAS(cublas_handle, false, false, nmo, nmo, nmo, -0.25, scratch, 0, nmo, P1, 0, nmo, 1.0, block, nmo);
-
-        // eq. (174)
-        // Coulomb halves: block += 1/2 (g2[A] P1 + g1[A] P2). These are rank one in the fitting index, so each is a
-        // single charge times a density; taking them as (m = k = 1) products keeps g1 and g2 on the device.
-        C_DGEMM_CUBLAS(cublas_handle, false, false, 1, nmo2, 1, 0.5, g2, A, 1, P1, 0, nmo2, 1.0, block, nmo2);
-        C_DGEMM_CUBLAS(cublas_handle, false, false, 1, nmo2, 1, 0.5, g1, A, 1, P2, 0, nmo2, 1.0, block, nmo2);
-
-        // B[A] has now been read for the last time
-        C_DCOPY_CUBLAS(cublas_handle, nmo2, block, 1, B_A, 1);
-    }
-
-    CHECK_CUDA(cudaFree(g1));
-    CHECK_CUDA(cudaFree(g2));
-    CHECK_CUDA(cudaFree(scratch));
-    CHECK_CUDA(cudaFree(block));
-}
 void RDFMP2::form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C,
                                            const double* P_mo, double* G) {
     // The separable and reference TPDMs (Aikens 190, 204) combine to
@@ -2422,7 +2323,7 @@ void RDFMP2::form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints,
     //       - 1/4 J^x[P1 - P2] + 1/4 (K^x[P1_pos] + K^x[P1_neg + P2]),
     // where stacking the rows of two factors, [L_X; L_Y], factors X + Y. One call takes one exchange scale for all of
     // its blocks, so the exchange terms are grouped by sign into two calls.
-    // This replaces compute_3c_ints + form_gamma3_separable_cuest + compute_3c_derivative, which hold naux * nmo^2.
+    // Nothing of size naux * nmo^2 is formed: the two calls work from the DF plan's cached integrals.
     int nocc = Cfocc_->colspi()[0] + Caocc_->colspi()[0];
     int nmo = nocc + Cavir_->colspi()[0] + Cfvir_->colspi()[0];
     int nao = basisset_->nbf();
@@ -2586,8 +2487,6 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
         steps.push_back({"RI MO derivative",
                          d * (P + gamma3 + W + 3 * natom) + ints.query_3c_derivative({naocc}, {navir})});
     } else {
-        size_t naux = get_basisset("DF_BASIS_SCF")->nbf();
-
         // The exchange queries need the cached plan; an integral-direct one rejects them
         size_t qJ = ints.query_J();
         size_t qK_occ = ints.query_K_nonsymmetric(nocc);
@@ -2613,14 +2512,18 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
         }
 
         if (!options_.get_bool("ONEPDM")) {
-            // the seven AO matrices left once veff is released
-            size_t ao = 7 * nao * nao;
-            size_t B = naux * nmo * nmo;
-            steps.push_back({"B (JK)", d * (ao + B) + ints.query_3c_ints({nmo}, {nmo})});
-            // + P_hf_mo, P_total_mo; g1, g2, scratch, block in form_gamma3_separable_cuest
-            steps.push_back({"gamma3 (JK)", d * (ao + B + 4 * nmo * nmo + 2 * naux)});
-            steps.push_back({"JK MO derivative",
-                             d * (ao + B + 3 * natom) + ints.query_3c_derivative({nmo}, {nmo})});
+            // form_separable_gradient_cuest. Live: the seven AO matrices left once veff is released, P_mo and
+            // scratch_mo, then D_plus, D_minus, the factors L and L1 (nfac rows each) and G1. The eigensolve before the
+            // calls needs less. With DFMP2_P2_TOLERANCE = 0 (default) no eigenvalue is dropped, so
+            // nfac = npos + nneg + nocc = nmo + nocc; the split into npos / nneg is not known before the eigensolve,
+            // so the blocks are sized as if nneg = 0. Calls as in form_separable_gradient_cuest.
+            size_t nfac = nmo + nocc;
+            size_t live = d * (7 * nao * nao + 2 * nmo * nmo + 2 * nao * nao + 2 * nfac * nao + 3 * natom);
+            size_t call1 = ints.query_jk_derivative(0.25, -0.25, {nmo + nocc},
+                                                    CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_RECOMPUTE);
+            size_t call2 = ints.query_jk_derivative(-0.25, 0.25, {nmo, nocc},
+                                                    CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_OVERWRITE);
+            steps.push_back({"Separable gradient", live + std::max(call1, call2)});
         }
     }
 
@@ -2653,7 +2556,7 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
                  "DFMP2: the cuEST gradient will not fit in device memory. The %s step \"%s\" needs %.3f GiB on top "
                  "of the %s plan, and %.3f GiB is usable.%s",
                  fit, worst->first.c_str(), worst->second / gib, direct ? "integral-direct" : "cached", usable / gib,
-                 options_.get_bool("CUEST_INTS_DIRECT") ? "" : " Try integral-direct mode (set cuest_ints_direct true).");
+                 (jk || options_.get_bool("CUEST_INTS_DIRECT")) ? "" : " Try integral-direct mode (set cuest_ints_direct true).");
         throw PSIEXCEPTION(msg);
     }
 }
