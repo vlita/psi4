@@ -46,11 +46,12 @@
 
 namespace psi {
 
-cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options)
+cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
+                         bool integral_direct)
     : primary_(primary), 
       auxiliary_(auxiliary), 
       pq_threshold_(1.0E-14), 
-      integral_direct_(false)
+      integral_direct_(integral_direct)
 {
     if (!primary_ || !auxiliary_) {
         throw PSIEXCEPTION("cuESTMOInts: primary and auxiliary basis sets must be non-null.");
@@ -60,7 +61,6 @@ cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<Basi
     }
     
     pq_threshold_ = options.get_double("INTS_TOLERANCE");
-    integral_direct_ = options.get_bool("CUEST_INTS_DIRECT"); 
     common_init();
 }
 
@@ -313,7 +313,7 @@ void cuESTMOInts::compute_jk_derivative(double density_scale, const double* d_D,
                                         cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy, double* d_grad) {
     if (integral_direct() && coefficient_scale != 0.0) {
         throw PSIEXCEPTION("cuESTMOInts::compute_jk_derivative: the exchange gradient needs cached 3-index integrals; "
-                           "it is not available with CUEST_INTS_DIRECT.");
+                           "it is not available on an integral-direct plan.");
     }
     for (uint64_t n : nvec) {
         if (n == 0) throw PSIEXCEPTION("cuESTMOInts::compute_jk_derivative: empty coefficient block.");

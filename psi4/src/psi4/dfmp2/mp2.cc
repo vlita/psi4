@@ -1041,7 +1041,7 @@ void RDFMP2::form_Bia_cuest() {
     cuest_common::print_memory_header();
 
     // Most likely to OOM here (DFIntPlanCreate) if NOT using integral direct
-    auto mo_ints = std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_);
+    auto mo_ints = std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_, options_.get_bool("CUEST_INTS_DIRECT"));
 
     cuest_common::print_memory_row("Bia buffer", sizeof(double) * naux * naocc * navir, 0);
 
@@ -1442,7 +1442,8 @@ void RDFMP2::form_gradient_cuest() {
     // included: the amplitudes only use the active virtuals, but the Lagrangian needs the rest (Aikens 159, 182).
     timer_on("DFMP2 cuEST MO Ints");
 
-    auto mo_ints_ri = std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_);
+    auto mo_ints_ri =
+        std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_, options_.get_bool("CUEST_INTS_DIRECT"));
 
     size_t B_ri_size = naux_ri * ((size_t)nocc * nocc + (size_t)nocc * nvir + (size_t)nvir * nvir);
     cuest_common::print_memory_row("B_oo, B_ov, B_vv", sizeof(double) * B_ri_size,
@@ -1614,7 +1615,8 @@ void RDFMP2::form_gradient_cuest() {
     }
 
     // From here on, the J/K builds and the separable TPDM use the SCF's own fitting basis
-    auto mo_ints_jk = std::make_shared<cuESTMOInts>(basisset_, jkbasis, options_);
+    // Always cached: the J/K builds below need exchange, which an integral-direct plan cannot do
+    auto mo_ints_jk = std::make_shared<cuESTMOInts>(basisset_, jkbasis, options_, false);
 
     double* half_L_ai = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &half_L_ai, sizeof(double) * (size_t)nvir * nocc));
