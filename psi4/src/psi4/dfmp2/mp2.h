@@ -189,6 +189,9 @@ class RDFMP2 : public DFMP2 {
     // forming the MO three-center integrals; needs a plan with cached integrals. G [natom, 3] is overwritten.
     void form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* P_mo,
                                        double* G);
+    // Size every gradient step that runs on this plan before any of them runs, and throw if one will not fit in the
+    // free device memory. RI: the RI steps. JK: the J/K steps and the separable gradient.
+    void check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk);
     // Store the (relaxed or unrelaxed) OPDM and natural orbitals from a DEVICE spin-summed MO correlation density
     void store_opdm_cuest(const double* d_P_mo, bool relaxed);
 #endif

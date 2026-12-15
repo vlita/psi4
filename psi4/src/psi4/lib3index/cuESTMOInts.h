@@ -88,6 +88,12 @@ class cuESTMOInts {
     cuESTMOInts(const cuESTMOInts&) = delete;
     cuESTMOInts& operator=(const cuESTMOInts&) = delete;
 
+    /// Temporary device bytes the matching compute_* call would allocate, from cuEST's workspace queries (no compute)
+    size_t query_3c_ints(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright) const;
+    size_t query_3c_derivative(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright) const;
+    size_t query_J() const;
+    size_t query_K_nonsymmetric(uint64_t nvec) const;
+
     /**
      * Fitted 3-index MO integrals B(Q|lr) = sum_mn B(Q|mn) C_ml C_nr for each (left, right) pair.
      *
