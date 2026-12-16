@@ -51,6 +51,7 @@ cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<Basi
     : primary_(primary), 
       auxiliary_(auxiliary), 
       pq_threshold_(1.0E-14), 
+      fitting_condition_(1.0E-12),
       integral_direct_(integral_direct)
 {
     if (!primary_ || !auxiliary_) {
@@ -61,6 +62,12 @@ cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<Basi
     }
     
     pq_threshold_ = options.get_double("INTS_TOLERANCE");
+    fitting_condition_ = options.get_double("DF_FITTING_CONDITION");
+
+    // As in cuESTJK: CUEST_MIXED_PRECISION false turns off all mixed precision emulation on the handle
+    if (!options.get_bool("CUEST_MIXED_PRECISION")) {
+        CHECK_CUEST(cuestSetMathMode(cuest_handle, CUEST_NATIVE_FP64_MATH_MODE));
+    }
     common_init();
 }
 
@@ -142,6 +149,23 @@ void cuESTMOInts::common_init() {
     CHECK_CUEST(cuestParametersCreate(
         CUEST_DFINTPLAN_PARAMETERS,
         reinterpret_cast<void**>(&dfint_params)));
+
+    // psi4 fits with J^{-1/2} from Matrix::power, dropping metric eigenvalues below DF_FITTING_CONDITION times the
+    // largest one. MATRIXPOWER with a relative cutoff (FITTING_RELATIVE_CONDITIONING, default 1) is the cuEST
+    // counterpart; the cuEST default is QR with a 1e-12 cutoff.
+    auto fitting_algorithm = CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM_MATRIXPOWER;
+    CHECK_CUEST(cuestParametersConfigure(
+        CUEST_DFINTPLAN_PARAMETERS,
+        dfint_params,
+        CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM,
+        &fitting_algorithm,
+        sizeof(fitting_algorithm)));
+    CHECK_CUEST(cuestParametersConfigure(
+        CUEST_DFINTPLAN_PARAMETERS,
+        dfint_params,
+        CUEST_DFINTPLAN_PARAMETERS_FITTING_CUTOFF,
+        &fitting_condition_,
+        sizeof(double)));
 
     int32_t integral_direct = integral_direct_;
     CHECK_CUEST(cuestParametersConfigure(
