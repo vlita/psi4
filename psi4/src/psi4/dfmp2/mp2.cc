@@ -2328,7 +2328,7 @@ void RDFMP2::form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints,
     int nmo = nocc + Cavir_->colspi()[0] + Cfvir_->colspi()[0];
     int nao = basisset_->nbf();
     int natom = molecule_->natom();
-    double tolerance = options_.get_double("DFMP2_P2_TOLERANCE");
+    double tolerance = options_.get_double("DFMP2_P_TOLERANCE");
 
     // P1 = sym(P) + 1/2 P_SCF in the MO basis, and 1/2 P_SCF is 1 on the occupied diagonal
     double* P1 = nullptr;
@@ -2514,7 +2514,7 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
         if (!options_.get_bool("ONEPDM")) {
             // form_separable_gradient_cuest. Live: the seven AO matrices left once veff is released, P_mo and
             // scratch_mo, then D_plus, D_minus, the factors L and L1 (nfac rows each) and G1. The eigensolve before the
-            // calls needs less. With DFMP2_P2_TOLERANCE = 0 (default) no eigenvalue is dropped, so
+            // calls needs less. With DFMP2_P_TOLERANCE = 0 (default) no eigenvalue is dropped, so
             // nfac = npos + nneg + nocc = nmo + nocc; the split into npos / nneg is not known before the eigensolve,
             // so the blocks are sized as if nneg = 0. Calls as in form_separable_gradient_cuest.
             size_t nfac = nmo + nocc;
