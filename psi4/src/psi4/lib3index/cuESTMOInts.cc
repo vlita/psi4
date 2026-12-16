@@ -63,11 +63,6 @@ cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<Basi
     
     pq_threshold_ = options.get_double("INTS_TOLERANCE");
     fitting_condition_ = options.get_double("DF_FITTING_CONDITION");
-
-    // As in cuESTJK: CUEST_MIXED_PRECISION false turns off all mixed precision emulation on the handle
-    if (!options.get_bool("CUEST_MIXED_PRECISION")) {
-        CHECK_CUEST(cuestSetMathMode(cuest_handle, CUEST_NATIVE_FP64_MATH_MODE));
-    }
     common_init();
 }
 
