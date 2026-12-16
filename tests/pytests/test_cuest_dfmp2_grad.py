@@ -40,6 +40,22 @@ _ATOL_E = 1e-7
 _ATOL_G = 1e-6
 
 
+def _report(label, cpu, gpu):
+    """Print the CPU and cuEST results and their differences (visible with pytest -s)."""
+    print(f"\n==> {label}: CPU vs cuEST <==")
+    for key, name in (("scf", "SCF total"), ("ss", "MP2 SS"), ("os", "MP2 OS"), ("total", "MP2 total")):
+        print(f"  {name:10s}  CPU {cpu[key]: 18.12f}  cuEST {gpu[key]: 18.12f}  diff {gpu[key] - cpu[key]: .3e}")
+
+    diff = gpu["grad"] - cpu["grad"]
+    print(f"\n  {'atom':>4s} {'xyz':>3s} {'CPU':>18s} {'cuEST':>18s} {'cuEST - CPU':>12s}")
+    for atom in range(diff.shape[0]):
+        for xyz in range(3):
+            print(f"  {atom:4d} {'xyz'[xyz]:>3s} {cpu['grad'][atom, xyz]: 18.12f} {gpu['grad'][atom, xyz]: 18.12f} "
+                  f"{diff[atom, xyz]: 12.3e}")
+    print(f"\n  gradient max |diff| {abs(diff).max():.3e}   rms diff {(diff**2).mean()**0.5:.3e}   "
+          f"max |CPU| {abs(cpu['grad']).max():.3e}")
+
+
 def _run_mp2_gradient(use_cuest, freeze_core, num_frozen_uocc):
     psi4.core.clean()
     psi4.core.clean_options()
@@ -84,6 +100,8 @@ def _run_mp2_gradient(use_cuest, freeze_core, num_frozen_uocc):
 def test_cuest_dfmp2_gradient_benzene_pd_dimer(freeze_core, num_frozen_uocc):
     cpu = _run_mp2_gradient(use_cuest=False, freeze_core=freeze_core, num_frozen_uocc=num_frozen_uocc)
     gpu = _run_mp2_gradient(use_cuest=True, freeze_core=freeze_core, num_frozen_uocc=num_frozen_uocc)
+
+    _report(f"freeze_core={freeze_core}, num_frozen_uocc={num_frozen_uocc}", cpu, gpu)
 
     # Sanity: a real MP2 calculation happened, and the gradient is not trivially zero.
     assert cpu["os"] < -1e-1 and cpu["ss"] < -1e-2
