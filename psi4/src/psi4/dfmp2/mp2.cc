@@ -2290,16 +2290,23 @@ void RDFMP2::solve_z_vector_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const do
     double rz_old = 0.0;
     C_DDOT_CUBLAS(cublas_handle, nvo, r, 0, 1, p, 0, 1, &rz_old);
 
+    // As in CGRSolver::check_convergence, the residual is measured relative to the right-hand side
+    double b_norm = 0.0;
+    C_DDOT_CUBLAS(cublas_handle, nvo, minus_L_ai, 0, 1, minus_L_ai, 0, 1, &b_norm);
+    b_norm = std::sqrt(b_norm);
+
     outfile->Printf("  ==> Z-Vector Iterations (cuEST) <==\n\n");
-    outfile->Printf("    %-4s %12s\n", "Iter", "Residual");
+    outfile->Printf("    %-4s %12s\n", "Iter", "|r| / |b|");
 
     bool converged = false;
     for (int iteration = 1; iteration <= maxiter; iteration++) {
         double r_norm = 0.0;
         C_DDOT_CUBLAS(cublas_handle, nvo, r, 0, 1, r, 0, 1, &r_norm);
         r_norm = std::sqrt(r_norm);
-        outfile->Printf("    %-4d %12.4e\n", iteration - 1, r_norm);
-        if (r_norm <= tolerance) {
+        // b = 0 has the solution 0, which the Jacobi guess already is
+        double relative = b_norm > 0.0 ? r_norm / b_norm : 0.0;
+        outfile->Printf("    %-4d %12.4e\n", iteration - 1, relative);
+        if (relative < tolerance) {
             converged = true;
             break;
         }
