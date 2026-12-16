@@ -2484,6 +2484,7 @@ void RDFMP2::form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints,
     CHECK_CUDA(cudaFree(L));
     CHECK_CUDA(cudaFree(D_plus));
     CHECK_CUDA(cudaFree(D_minus));
+}
 void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
     // Each step's peak is the sum of the buffers live at its worst point, as allocated in form_gradient_cuest and
     // the helpers it calls, plus cuEST's temporary workspace from its own workspace queries. Only buffers allocated
