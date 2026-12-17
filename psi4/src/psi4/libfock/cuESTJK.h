@@ -69,6 +69,13 @@ class PSI_API cuESTJK : public JK {
     cuestWorkspace_t* cuest_pair_list_ws_ptr_;
     cuestWorkspace_t* cuest_dfint_plan_ws_ptr_;
 
+    // Exact (four-center, integral-direct) J/K in place of DF, for SCF_TYPE DIRECT; no auxiliary basis is used
+    bool direct_ = false;
+    cuestDirectIntPlan_t cuest_direct_plan_ = nullptr;
+    cuestWorkspace_t* cuest_directint_plan_ws_ptr_ = nullptr;
+
+    void compute_JK_direct();
+
     std::string name() override { return "cuESTJK"; }
     size_t memory_estimate() override;
     bool C1() const override { return true; }
@@ -84,7 +91,9 @@ class PSI_API cuESTJK : public JK {
     void destroy_cuest_objects();
 
    public:
-    cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options);
+    /// direct: exact J/K from four-center integrals (cuestDirectIntPlan_t); auxiliary is then ignored and may be null
+    cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
+            bool direct = false);
     ~cuESTJK() override;
 
     void set_condition(double condition) { condition_ = condition; }

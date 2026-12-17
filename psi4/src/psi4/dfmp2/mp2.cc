@@ -877,6 +877,8 @@ void RDFMP2::print_header() {
     outfile->Printf("\t    %-16s %8s\n", "cuBLAS:", "disabled");
     outfile->Printf("\t  3-index integrals\n");
     outfile->Printf("\t    %-16s %8s\n", "Mode:", ints_mode);
+    outfile->Printf("\t  Reference J/K\n");
+    outfile->Printf("\t    %-16s %8s\n", "Mode:", options_.get_str("SCF_TYPE") == "DIRECT" ? "exact" : "DF");
     outfile->Printf("\t -----------------------------\n\n");
 #endif
 }
@@ -1586,9 +1588,12 @@ void RDFMP2::form_gradient_cuest() {
         return;
     }
 
-    // From here on, the J/K builds and the separable TPDM use the SCF's own fitting basis
-    // Always cached: the J/K builds below need exchange, which an integral-direct plan cannot do
-    auto mo_ints_jk = std::make_shared<cuESTMOInts>(basisset_, jkbasis, options_, false);
+    // From here on, the J/K builds and the separable TPDM are those of the reference. A DF reference uses the SCF's
+    // own fitting basis, always cached: the J/K builds below need exchange, which an integral-direct DF plan cannot
+    // do. An exact (SCF_TYPE DIRECT) reference uses exact J/K, with no 3-index tensor at all.
+    bool exact_jk = options_.get_str("SCF_TYPE") == "DIRECT";
+    auto mo_ints_jk = exact_jk ? std::make_shared<cuESTMOInts>(basisset_, options_)
+                               : std::make_shared<cuESTMOInts>(basisset_, jkbasis, options_, false);
     check_gradient_memory_cuest(*mo_ints_jk, true);
 
     double* half_L_ai = nullptr;
@@ -2110,6 +2115,25 @@ void RDFMP2::form_veff_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double*
     CHECK_CUDA(cudaMalloc((void**) &P_sym, sizeof(double) * (size_t)nmo * nmo));
     symmetrize(nmo, 0.5, P_mo, P_sym);
 
+    if (jk_ints->exact_jk()) {
+        // D = C^T P_sym C is symmetric, which is all the exact exchange build needs, so nothing is factored
+        // (and DFMP2_P2_TOLERANCE, which only truncates the factors, does not apply)
+        double* D = nullptr;
+        CHECK_CUDA(cudaMalloc((void**) &D, sizeof(double) * (size_t)nao * nao));
+        mo_to_ao(nmo, nao, d_C, P_sym, D);
+        CHECK_CUDA(cudaFree(P_sym));
+
+        jk_ints->compute_J(D, veff);
+        double* K = nullptr;
+        CHECK_CUDA(cudaMalloc((void**) &K, sizeof(double) * (size_t)nao * nao));
+        jk_ints->compute_K_symmetric(D, K);
+        C_DAXPY_CUBLAS(cublas_handle, nao * nao, -0.5, K, 1, veff, 1);
+
+        CHECK_CUDA(cudaFree(D));
+        CHECK_CUDA(cudaFree(K));
+        return;
+    }
+
     double* evals = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &evals, sizeof(double) * nmo));
     int* info = nullptr;
@@ -2255,12 +2279,23 @@ void RDFMP2::solve_z_vector_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const do
         C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, 1.0, left, 0, nao, d_Cocc, 0, nao, 0.0, D, nao);
         symmetrize(nao, 0.5, D, D_sym);
         jk_ints->compute_J(D_sym, J);
-        jk_ints->compute_K_nonsymmetric(nocc, left, d_Cocc, K);
+        if (jk_ints->exact_jk()) {
+            // The exact exchange build needs a symmetric density. With K(D)_pr = sum_qs (pq|rs) D_qs,
+            //     K(D)^T_pr = K(D)_rp = sum_qs (rq|ps) D_qs = sum_qs (ps|rq) D_qs = sum_sq (pq|rs) D_sq = K(D^T)_pr,
+            // using (rq|ps) = (ps|rq) and then renaming q <-> s. So K(D) + K(D)^T = K(D + D^T) = 2 K(D_sym).
+            jk_ints->compute_K_symmetric(D_sym, K);
 
-        // J <- 4 J - (K + K^T); D is free again and holds K + K^T
-        symmetrize(nao, 1.0, K, D);
-        C_DSCAL_CUBLAS(cublas_handle, nao * nao, 4.0, J, 1);
-        C_DAXPY_CUBLAS(cublas_handle, nao * nao, -1.0, D, 1, J, 1);
+            // J <- 4 J - 2 K(D_sym)
+            C_DSCAL_CUBLAS(cublas_handle, nao * nao, 4.0, J, 1);
+            C_DAXPY_CUBLAS(cublas_handle, nao * nao, -2.0, K, 1, J, 1);
+        } else {
+            jk_ints->compute_K_nonsymmetric(nocc, left, d_Cocc, K);
+
+            // J <- 4 J - (K + K^T); D is free again and holds K + K^T
+            symmetrize(nao, 1.0, K, D);
+            C_DSCAL_CUBLAS(cublas_handle, nao * nao, 4.0, J, 1);
+            C_DAXPY_CUBLAS(cublas_handle, nao * nao, -1.0, D, 1, J, 1);
+        }
 
         // out = C_vir J C_occ^T + (eps_a - eps_i) x
         C_DGEMM_CUBLAS(cublas_handle, false, false, nvir, nao, nao, 1.0, d_Cvir, 0, nao, J, 0, nao, 0.0, scratch, nao);
@@ -2377,6 +2412,34 @@ void RDFMP2::form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints,
     set_diagonal(nocc, nmo, 1.0, half_P_hf, stream_handle);
     C_DAXPY_CUBLAS(cublas_handle, nmo * nmo, 1.0, half_P_hf, 1, P1, 1);
     CHECK_CUDA(cudaFree(half_P_hf));
+
+    if (jk_ints->exact_jk()) {
+        // The exact bilinear derivatives take the two densities as they are:
+        //     cuestDirectCoulombBilinearDerivativeCompute:          sum D1_pq (pq|rs)^x D2_rs = J^x[D1, D2]
+        //     cuestDirectSymmetricExchangeBilinearDerivativeCompute: sum D1_pq (pr|qs)^x D2_rs,
+        // and with p = m, q = n, r = l the latter is sum D1_mn (ml|ns)^x D2_ls = K^x[D1, D2]. Both AO densities
+        // are symmetric, as the exchange one requires. T = J^x[P1, P2] - 1/2 K^x[P1, P2].
+        double* P1_ao = nullptr;
+        CHECK_CUDA(cudaMalloc((void**) &P1_ao, sizeof(double) * (size_t)nao * nao));
+        mo_to_ao(nmo, nao, d_C, P1, P1_ao);
+        CHECK_CUDA(cudaFree(P1));
+
+        // P2 = P_SCF = 2 C_occ^T C_occ
+        double* P2_ao = nullptr;
+        CHECK_CUDA(cudaMalloc((void**) &P2_ao, sizeof(double) * (size_t)nao * nao));
+        C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, 2.0, d_C, 0, nao, d_C, 0, nao, 0.0, P2_ao, nao);
+
+        double* G_K = nullptr;
+        CHECK_CUDA(cudaMalloc((void**) &G_K, sizeof(double) * (size_t)natom * 3));
+        jk_ints->compute_J_bilinear_derivative(P1_ao, P2_ao, G);
+        jk_ints->compute_K_bilinear_derivative(P1_ao, P2_ao, G_K);
+        C_DAXPY_CUBLAS(cublas_handle, natom * 3, -0.5, G_K, 1, G, 1);
+
+        CHECK_CUDA(cudaFree(G_K));
+        CHECK_CUDA(cudaFree(P1_ao));
+        CHECK_CUDA(cudaFree(P2_ao));
+        return;
+    }
 
     // D_plus / D_minus = C^T P1 C +/- P_SCF, with P_SCF = 2 C_occ^T C_occ
     double* D_plus = nullptr;
@@ -2522,6 +2585,29 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
         size_t live = d * (B + P + W + 3 * natom);
         steps.push_back({"Occupied pass (min)", live + occ_block});
         steps.push_back({"Virtual pass (min)", live + vir_block});
+    } else if (ints.exact_jk()) {
+        size_t qJK = std::max(ints.query_J(), ints.query_K_symmetric());
+
+        // form_veff_cuest, exact: P_sym, D and mo_to_ao's [nao, nmo] scratch, then D, K and the J or K workspace
+        size_t veff = std::max(d * (nmo * nmo + nao * nao + nao * nmo), d * 2 * nao * nao + qJK);
+
+        // v, scratch, half_L_ai
+        steps.push_back({"Fock response", d * (nao * nao + nvir * nao + nvir * nocc) + veff});
+        // half_L_ai, half_P_ai; left, D, D_sym, J, K, scratch; r, p, zr, Ap
+        steps.push_back({"Z-vector",
+                         d * (2 * nvir * nocc + nocc * nao + 4 * nao * nao + nvir * nao + 4 * nvir * nocc) + qJK});
+
+        if (!options_.get_bool("ONEPDM")) {
+            // W_I_ao, W_II_ao, P_ao, p1, W_hf, veff, scratch_ao, W_III_ao
+            steps.push_back({"W terms", d * 8 * nao * nao + veff});
+
+            // form_separable_gradient_cuest, exact. Live: the seven AO matrices left once veff is released, P_mo
+            // and scratch_mo, then P1, P1_ao, P2_ao and G_K, plus mo_to_ao's scratch or a derivative's workspace
+            size_t live = d * (7 * nao * nao + 2 * nmo * nmo + nmo * nmo + 2 * nao * nao + 3 * natom);
+            size_t work = std::max({d * nao * nmo, ints.query_J_bilinear_derivative(),
+                                    ints.query_K_bilinear_derivative()});
+            steps.push_back({"Separable gradient", live + work});
+        }
     } else {
         // The exchange queries need the cached plan; an integral-direct one rejects them
         size_t qJ = ints.query_J();
@@ -2573,8 +2659,9 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
 
     const char* fit = jk ? "JK" : "RI";
     bool direct = ints.integral_direct();
+    const char* mode = ints.exact_jk() ? "exact" : (direct ? "integral-direct" : "cached");
 
-    outfile->Printf("\n  ==> cuEST %s Gradient Memory, %s [GiB] <==\n\n", fit, direct ? "integral-direct" : "cached");
+    outfile->Printf("\n  ==> cuEST %s Gradient Memory, %s [GiB] <==\n\n", fit, mode);
     outfile->Printf("    Usable: %.3f\n\n", usable / gib);
     outfile->Printf("    %-20s %12s\n", "Step", "Peak");
     outfile->Printf("    %-20s %12s\n", "--------------------", "----------");
@@ -2591,7 +2678,7 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
         snprintf(msg, sizeof(msg),
                  "DFMP2: the cuEST gradient will not fit in device memory. The %s step \"%s\" needs %.3f GiB on top "
                  "of the %s plan, and %.3f GiB is usable.%s",
-                 fit, worst->first.c_str(), worst->second / gib, direct ? "integral-direct" : "cached", usable / gib,
+                 fit, worst->first.c_str(), worst->second / gib, mode, usable / gib,
                  (jk || options_.get_bool("CUEST_INTS_DIRECT")) ? "" : " Try integral-direct mode (set cuest_ints_direct true).");
         throw PSIEXCEPTION(msg);
     }

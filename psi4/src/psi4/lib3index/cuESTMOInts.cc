@@ -31,6 +31,7 @@
 #ifdef USING_cuEST
 
 #include <algorithm>
+#include <string>
 
 #include <cuda_runtime.h>
 
@@ -66,6 +67,23 @@ cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<Basi
     common_init();
 }
 
+cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, Options& options)
+    : primary_(primary),
+      pq_threshold_(1.0E-14),
+      fitting_condition_(1.0E-12),
+      integral_direct_(0),
+      exact_jk_(true)
+{
+    if (!primary_) {
+        throw PSIEXCEPTION("cuESTMOInts: the primary basis set must be non-null.");
+    }
+
+    pq_threshold_ = options.get_double("INTS_TOLERANCE");
+    cuest_primary_basis_ = primary_->cuest_basis();
+    build_pair_list();
+    build_direct_plan();
+}
+
 cuESTMOInts::~cuESTMOInts() {
     if (cuest_oe_plan_) {
         CHECK_CUEST(cuestOEIntPlanDestroy(cuest_oe_plan_));
@@ -78,6 +96,15 @@ cuESTMOInts::~cuESTMOInts() {
     if (cuest_df_plan_) {
         CHECK_CUEST(cuestDFIntPlanDestroy(cuest_df_plan_));
         cuest_df_plan_ = nullptr;
+    }
+    // the direct plan is invalid once the pair list is destroyed, so it goes first
+    if (cuest_direct_plan_) {
+        CHECK_CUEST(cuestDirectIntPlanDestroy(cuest_direct_plan_));
+        cuest_direct_plan_ = nullptr;
+    }
+    if (cuest_directint_plan_ws_ptr_) {
+        cuest_common::freeWorkspace(cuest_directint_plan_ws_ptr_);
+        cuest_directint_plan_ws_ptr_ = nullptr;
     }
     if (cuest_pair_list_) {
         CHECK_CUEST(cuestAOPairListDestroy(cuest_pair_list_));
@@ -93,11 +120,7 @@ cuESTMOInts::~cuESTMOInts() {
     }
 }
 
-void cuESTMOInts::common_init() {
-    // basis handles
-    cuest_primary_basis_ = primary_->cuest_basis();
-    cuest_auxiliary_basis_ = auxiliary_->cuest_basis();
-
+void cuESTMOInts::build_pair_list() {
     cuestWorkspaceDescriptor_t persistentWorkspaceDescriptor;
     cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
 
@@ -139,6 +162,66 @@ void cuESTMOInts::common_init() {
     CHECK_CUEST(cuestParametersDestroy(
         CUEST_AOPAIRLIST_PARAMETERS,
         pair_params));
+}
+
+void cuESTMOInts::build_direct_plan() {
+    // Default parameters: exchange fraction 1, no long-range exchange, i.e. Hartree-Fock exchange
+    cuestDirectIntPlanParameters_t direct_params;
+    CHECK_CUEST(cuestParametersCreate(
+        CUEST_DIRECTINTPLAN_PARAMETERS,
+        reinterpret_cast<void**>(&direct_params)));
+
+    cuestWorkspaceDescriptor_t persistentWorkspaceDescriptor;
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+
+    CHECK_CUEST(cuestDirectIntPlanCreateWorkspaceQuery(
+        cuest_handle,
+        cuest_primary_basis_,
+        cuest_pair_list_,
+        direct_params,
+        &persistentWorkspaceDescriptor,
+        &temporaryWorkspaceDescriptor,
+        nullptr));
+
+    cuest_directint_plan_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
+    cuestWorkspace_t* temporaryDirectIntPlanWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
+
+    CHECK_CUEST(cuestDirectIntPlanCreate(
+        cuest_handle,
+        cuest_primary_basis_,
+        cuest_pair_list_,
+        direct_params,
+        cuest_directint_plan_ws_ptr_,
+        temporaryDirectIntPlanWorkspace,
+        &cuest_direct_plan_));
+
+    cuest_common::freeWorkspace(temporaryDirectIntPlanWorkspace);
+    CHECK_CUEST(cuestParametersDestroy(
+        CUEST_DIRECTINTPLAN_PARAMETERS,
+        direct_params));
+}
+
+void cuESTMOInts::require_df(const char* caller) const {
+    if (exact_jk_) {
+        throw PSIEXCEPTION(std::string("cuESTMOInts::") + caller + ": needs a DF plan; this object is exact-JK.");
+    }
+}
+
+void cuESTMOInts::require_exact_jk(const char* caller) const {
+    if (!exact_jk_) {
+        throw PSIEXCEPTION(std::string("cuESTMOInts::") + caller + ": needs an exact-JK plan; this object is DF.");
+    }
+}
+
+void cuESTMOInts::common_init() {
+    // basis handles
+    cuest_primary_basis_ = primary_->cuest_basis();
+    cuest_auxiliary_basis_ = auxiliary_->cuest_basis();
+
+    build_pair_list();
+
+    cuestWorkspaceDescriptor_t persistentWorkspaceDescriptor;
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
 
     cuestDFIntPlanParameters_t dfint_params;
     CHECK_CUEST(cuestParametersCreate(
@@ -202,6 +285,7 @@ void cuESTMOInts::common_init() {
 
 void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright,
                                   const double* d_Cleft, const double* d_Cright, double* d_out) {
+    require_df("compute_3c_ints");
     if (nleft.empty() || nleft.size() != nright.size()) {
         throw PSIEXCEPTION("cuESTMOInts::compute_3c_ints: need one or more (left, right) coefficient pairs.");
     }
@@ -262,6 +346,7 @@ void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std:
 void cuESTMOInts::compute_3c_derivative(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright,
                                         const double* d_Cleft, const double* d_Cright, const double* d_tpdm,
                                         double* d_grad) {
+    require_df("compute_3c_derivative");
     if (nleft.empty() || nleft.size() != nright.size()) {
         throw PSIEXCEPTION("cuESTMOInts::compute_3c_derivative: need one or more (left, right) coefficient pairs.");
     }
@@ -363,6 +448,7 @@ cuestDFSymmetricDerivativeComputeParameters_t jk_derivative_parameters(
 size_t cuESTMOInts::query_jk_derivative(double density_scale, double coefficient_scale,
                                         const std::vector<uint64_t>& nvec,
                                         cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy) const {
+    require_df("query_jk_derivative");
     cuestDFSymmetricDerivativeComputeParameters_t params = jk_derivative_parameters(policy);
 
     // same variable buffer as compute_jk_derivative
@@ -380,6 +466,7 @@ size_t cuESTMOInts::query_jk_derivative(double density_scale, double coefficient
 void cuESTMOInts::compute_jk_derivative(double density_scale, const double* d_D, double coefficient_scale,
                                         const std::vector<uint64_t>& nvec, const double* d_L,
                                         cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy, double* d_grad) {
+    require_df("compute_jk_derivative");
     if (integral_direct() && coefficient_scale != 0.0) {
         throw PSIEXCEPTION("cuESTMOInts::compute_jk_derivative: the exchange gradient needs cached 3-index integrals; "
                            "it is not available on an integral-direct plan.");
@@ -420,6 +507,23 @@ void cuESTMOInts::compute_jk_derivative(double density_scale, const double* d_D,
 }
 
 void cuESTMOInts::compute_J(const double* d_D, double* d_J) {
+    if (exact_jk_) {
+        cuestDirectCoulombComputeParameters_t params;
+        CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
+
+        cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+        CHECK_CUEST(cuestDirectCoulombComputeWorkspaceQuery(
+            cuest_handle, cuest_direct_plan_, params, &temporaryWorkspaceDescriptor, 1, d_D, d_J));
+
+        cuestWorkspace_t* temporaryWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
+        CHECK_CUEST(cuestDirectCoulombCompute(
+            cuest_handle, cuest_direct_plan_, params, temporaryWorkspace, 1, d_D, d_J));
+
+        cuest_common::freeWorkspace(temporaryWorkspace);
+        CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, params));
+        return;
+    }
+
     cuestDFCoulombComputeParameters_t params;
     CHECK_CUEST(cuestParametersCreate(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
 
@@ -448,6 +552,7 @@ void cuESTMOInts::compute_J(const double* d_D, double* d_J) {
 }
 
 void cuESTMOInts::compute_K_nonsymmetric(uint64_t nvec, const double* d_Cleft, const double* d_Cright, double* d_K) {
+    require_df("compute_K_nonsymmetric");
     cuestDFNonsymmetricExchangeComputeParameters_t params;
     CHECK_CUEST(cuestParametersCreate(CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
 
@@ -490,6 +595,7 @@ void cuESTMOInts::compute_K_nonsymmetric(uint64_t nvec, const double* d_Cleft, c
 }
 
 size_t cuESTMOInts::query_3c_ints(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright) const {
+    require_df("query_3c_ints");
     cuestDFMOIntegralsComputeParameters_t params;
     CHECK_CUEST(cuestParametersCreate(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
 
@@ -510,6 +616,7 @@ size_t cuESTMOInts::query_3c_ints(const std::vector<uint64_t>& nleft, const std:
 
 size_t cuESTMOInts::query_3c_derivative(const std::vector<uint64_t>& nleft,
                                         const std::vector<uint64_t>& nright) const {
+    require_df("query_3c_derivative");
     cuestDFMOIntegralsDerivativeComputeParameters_t params;
     CHECK_CUEST(cuestParametersCreate(CUEST_DFMOINTEGRALSDERIVATIVECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
 
@@ -529,6 +636,17 @@ size_t cuESTMOInts::query_3c_derivative(const std::vector<uint64_t>& nleft,
 }
 
 size_t cuESTMOInts::query_J() const {
+    if (exact_jk_) {
+        cuestDirectCoulombComputeParameters_t params;
+        CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
+        // the density and output buffers are optional in the query
+        cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+        CHECK_CUEST(cuestDirectCoulombComputeWorkspaceQuery(
+            cuest_handle, cuest_direct_plan_, params, &temporaryWorkspaceDescriptor, 1, nullptr, nullptr));
+        CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, params));
+        return temporaryWorkspaceDescriptor.deviceBufferSizeInBytes;
+    }
+
     cuestDFCoulombComputeParameters_t params;
     CHECK_CUEST(cuestParametersCreate(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
 
@@ -542,6 +660,7 @@ size_t cuESTMOInts::query_J() const {
 }
 
 size_t cuESTMOInts::query_K_nonsymmetric(uint64_t nvec) const {
+    require_df("query_K_nonsymmetric");
     cuestDFNonsymmetricExchangeComputeParameters_t params;
     CHECK_CUEST(cuestParametersCreate(CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
 
@@ -557,6 +676,102 @@ size_t cuESTMOInts::query_K_nonsymmetric(uint64_t nvec) const {
                                                                  1, nvec, nullptr, nullptr, nullptr));
 
     CHECK_CUEST(cuestParametersDestroy(CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS, params));
+    return temporaryWorkspaceDescriptor.deviceBufferSizeInBytes;
+}
+
+void cuESTMOInts::compute_K_symmetric(const double* d_D, double* d_K) {
+    require_exact_jk("compute_K_symmetric");
+
+    cuestDirectSymmetricExchangeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
+                                      reinterpret_cast<void**>(&params)));
+
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+    CHECK_CUEST(cuestDirectSymmetricExchangeComputeWorkspaceQuery(
+        cuest_handle, cuest_direct_plan_, params, &temporaryWorkspaceDescriptor, 1, d_D, d_K));
+
+    cuestWorkspace_t* temporaryWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
+    CHECK_CUEST(cuestDirectSymmetricExchangeCompute(
+        cuest_handle, cuest_direct_plan_, params, temporaryWorkspace, 1, d_D, d_K));
+
+    cuest_common::freeWorkspace(temporaryWorkspace);
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTSYMMETRICEXCHANGECOMPUTE_PARAMETERS, params));
+}
+
+size_t cuESTMOInts::query_K_symmetric() const {
+    require_exact_jk("query_K_symmetric");
+
+    cuestDirectSymmetricExchangeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
+                                      reinterpret_cast<void**>(&params)));
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+    CHECK_CUEST(cuestDirectSymmetricExchangeComputeWorkspaceQuery(
+        cuest_handle, cuest_direct_plan_, params, &temporaryWorkspaceDescriptor, 1, nullptr, nullptr));
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTSYMMETRICEXCHANGECOMPUTE_PARAMETERS, params));
+    return temporaryWorkspaceDescriptor.deviceBufferSizeInBytes;
+}
+
+void cuESTMOInts::compute_J_bilinear_derivative(const double* d_D1, const double* d_D2, double* d_grad) {
+    require_exact_jk("compute_J_bilinear_derivative");
+
+    cuestDirectCoulombDerivativeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTCOULOMBDERIVATIVECOMPUTE_PARAMETERS,
+                                      reinterpret_cast<void**>(&params)));
+
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+    CHECK_CUEST(cuestDirectCoulombBilinearDerivativeComputeWorkspaceQuery(
+        cuest_handle, cuest_direct_plan_, params, &temporaryWorkspaceDescriptor, 1, d_D1, d_D2, d_grad));
+
+    cuestWorkspace_t* temporaryWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
+    CHECK_CUEST(cuestDirectCoulombBilinearDerivativeCompute(
+        cuest_handle, cuest_direct_plan_, params, temporaryWorkspace, 1, d_D1, d_D2, d_grad));
+
+    cuest_common::freeWorkspace(temporaryWorkspace);
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTCOULOMBDERIVATIVECOMPUTE_PARAMETERS, params));
+}
+
+size_t cuESTMOInts::query_J_bilinear_derivative() const {
+    require_exact_jk("query_J_bilinear_derivative");
+
+    cuestDirectCoulombDerivativeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTCOULOMBDERIVATIVECOMPUTE_PARAMETERS,
+                                      reinterpret_cast<void**>(&params)));
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+    CHECK_CUEST(cuestDirectCoulombBilinearDerivativeComputeWorkspaceQuery(
+        cuest_handle, cuest_direct_plan_, params, &temporaryWorkspaceDescriptor, 1, nullptr, nullptr, nullptr));
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTCOULOMBDERIVATIVECOMPUTE_PARAMETERS, params));
+    return temporaryWorkspaceDescriptor.deviceBufferSizeInBytes;
+}
+
+void cuESTMOInts::compute_K_bilinear_derivative(const double* d_D1, const double* d_D2, double* d_grad) {
+    require_exact_jk("compute_K_bilinear_derivative");
+
+    cuestDirectSymmetricExchangeDerivativeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTSYMMETRICEXCHANGEDERIVATIVECOMPUTE_PARAMETERS,
+                                      reinterpret_cast<void**>(&params)));
+
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+    CHECK_CUEST(cuestDirectSymmetricExchangeBilinearDerivativeComputeWorkspaceQuery(
+        cuest_handle, cuest_direct_plan_, params, &temporaryWorkspaceDescriptor, 1, d_D1, d_D2, d_grad));
+
+    cuestWorkspace_t* temporaryWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
+    CHECK_CUEST(cuestDirectSymmetricExchangeBilinearDerivativeCompute(
+        cuest_handle, cuest_direct_plan_, params, temporaryWorkspace, 1, d_D1, d_D2, d_grad));
+
+    cuest_common::freeWorkspace(temporaryWorkspace);
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTSYMMETRICEXCHANGEDERIVATIVECOMPUTE_PARAMETERS, params));
+}
+
+size_t cuESTMOInts::query_K_bilinear_derivative() const {
+    require_exact_jk("query_K_bilinear_derivative");
+
+    cuestDirectSymmetricExchangeDerivativeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTSYMMETRICEXCHANGEDERIVATIVECOMPUTE_PARAMETERS,
+                                      reinterpret_cast<void**>(&params)));
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+    CHECK_CUEST(cuestDirectSymmetricExchangeBilinearDerivativeComputeWorkspaceQuery(
+        cuest_handle, cuest_direct_plan_, params, &temporaryWorkspaceDescriptor, 1, nullptr, nullptr, nullptr));
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTSYMMETRICEXCHANGEDERIVATIVECOMPUTE_PARAMETERS, params));
     return temporaryWorkspaceDescriptor.deviceBufferSizeInBytes;
 }
 

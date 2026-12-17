@@ -72,19 +72,35 @@ class cuESTMOInts {
     cuestWorkspace_t* cuest_pair_list_ws_ptr_ = nullptr;
     cuestWorkspace_t* cuest_dfint_plan_ws_ptr_ = nullptr;
 
+    // Exact (four-center, integral-direct) J/K plan, built instead of the DF plan by the exact-JK constructor
+    bool exact_jk_ = false;
+    cuestDirectIntPlan_t cuest_direct_plan_ = nullptr;
+    cuestWorkspace_t* cuest_directint_plan_ws_ptr_ = nullptr;
+
     // One-electron plan on the same pair list, only built if a one-electron derivative is requested
     cuestOEIntPlan_t cuest_oe_plan_ = nullptr;
     cuestWorkspace_t* cuest_oeint_plan_ws_ptr_ = nullptr;
 
     void common_init();
+    void build_pair_list();
+    void build_direct_plan();
     void build_oe_plan();
+    void require_df(const char* caller) const;
+    void require_exact_jk(const char* caller) const;
 
    public:
     /// integral_direct: build the DF plan without cached 3-index integrals. Such a plan cannot do exchange
     /// (compute_K_nonsymmetric returns CUEST_STATUS_INVALID_PLAN), so a plan used for J/K builds must not set it.
     cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
                 bool integral_direct);
+    /// Exact J/K: the pair list and a cuestDirectIntPlan_t on the primary basis, no auxiliary basis and no DF plan.
+    /// Only compute_J, compute_K_symmetric, the bilinear J/K derivatives and the one-electron derivatives are
+    /// available; the DF calls throw.
+    cuESTMOInts(std::shared_ptr<BasisSet> primary, Options& options);
     ~cuESTMOInts();
+
+    /// True if built by the exact-JK constructor
+    bool exact_jk() const { return exact_jk_; }
 
     cuESTMOInts(const cuESTMOInts&) = delete;
     cuESTMOInts& operator=(const cuESTMOInts&) = delete;
@@ -140,8 +156,23 @@ class cuESTMOInts {
                                const std::vector<uint64_t>& nvec, const double* d_L,
                                cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy, double* d_grad);
 
-    /// J(D) for a DEVICE symmetric AO density [nbf, nbf]; d_J is overwritten.
+    /// J(D) for a DEVICE symmetric AO density [nbf, nbf]; d_J is overwritten. Fitted on a DF plan, exact
+    /// (cuestDirectCoulombCompute) on an exact-JK one.
     void compute_J(const double* d_D, double* d_J);
+
+    /// Exact-JK only. K_pr = sum_qs (pq|rs) D_qs (cuestDirectSymmetricExchangeCompute) for a DEVICE symmetric AO
+    /// density [nbf, nbf]; a nonsymmetric one gives undefined results. d_K is overwritten.
+    void compute_K_symmetric(const double* d_D, double* d_K);
+    size_t query_K_symmetric() const;
+
+    /// Exact-JK only. Nuclear gradients of the bilinear forms, at fixed densities (no response or overlap terms),
+    ///     J^x[D1, D2] = sum D1_pq (pq|rs)^x D2_rs   (cuestDirectCoulombBilinearDerivativeCompute)
+    ///     K^x[D1, D2] = sum D1_pq (pr|qs)^x D2_rs   (cuestDirectSymmetricExchangeBilinearDerivativeCompute)
+    /// D1, D2: DEVICE AO densities [nbf, nbf], both symmetric for K^x. d_grad [natom, 3] is overwritten.
+    void compute_J_bilinear_derivative(const double* d_D1, const double* d_D2, double* d_grad);
+    void compute_K_bilinear_derivative(const double* d_D1, const double* d_D2, double* d_grad);
+    size_t query_J_bilinear_derivative() const;
+    size_t query_K_bilinear_derivative() const;
 
     /**
      * K_mn = sum_ls (ml|ns) sum_i L_il R_is with DEVICE coefficient buffers d_Cleft, d_Cright of

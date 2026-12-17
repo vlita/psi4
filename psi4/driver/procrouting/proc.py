@@ -2983,7 +2983,10 @@ def run_dfmp2_gradient(name, **kwargs):
         core.set_global_option('SCF_TYPE', 'DF')
         core.print_out("""    SCF Algorithm Type (re)set to DF.\n""")
 
-    if "DF" not in core.get_global_option('SCF_TYPE'):
+    # The cuEST gradient also takes an exact (SCF_TYPE DIRECT) reference: its J/K builds and derivatives are then
+    # exact as well, so the gradient stays that of E_HF(exact) + E_MP2(DF)
+    cuest_direct = core.get_option('SCF', 'USE_CUEST') and core.get_global_option('SCF_TYPE') == 'DIRECT'
+    if "DF" not in core.get_global_option('SCF_TYPE') and not cuest_direct:
         raise ValidationError('DF-MP2 gradients need DF-SCF reference.')
 
     # Bypass the scf call if a reference wavefunction is given

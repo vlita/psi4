@@ -55,7 +55,8 @@ extern cublasHandle_t cublas_handle;
 
 namespace psi {
 
-cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options)
+cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
+                 bool direct)
     : JK(primary),
       options_(options),
       auxiliary_(auxiliary),
@@ -67,9 +68,17 @@ cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> au
       cuest_df_plan_(nullptr),
       cuest_coulomb_compute_params_(nullptr),
       cuest_exchange_compute_params_(nullptr),
-      initialized_(false) 
+      initialized_(false),
+      cuest_pair_list_ws_ptr_(nullptr),
+      cuest_dfint_plan_ws_ptr_(nullptr),
+      direct_(direct)
 {
     cuest_common::ensure_cuest_initialized();
+
+    pq_threshold_ = options.get_double("INTS_TOLERANCE");
+    cuest_primary_basis_ = primary->cuest_basis();
+
+    if (direct_) return;
 
     // cuEST's density-fitting integral plan requires a spherical-harmonic
     // auxiliary basis; the orbital (primary) basis may be Cartesian. Without
@@ -83,11 +92,9 @@ cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> au
                            "the orbital (primary) basis may remain Cartesian.");
     }
 
-    cuest_primary_basis_ = primary->cuest_basis();
     cuest_auxiliary_basis_ = auxiliary->cuest_basis();
 
     condition_ = options.get_double("DF_FITTING_CONDITION");
-    pq_threshold_ = options.get_double("INTS_TOLERANCE");
     dfk_slices_ = options.get_int("CUEST_DFK_SLICES");
     dfk_moduli_ = options.get_int("CUEST_DFK_MODULI");
 }
@@ -119,6 +126,59 @@ void cuESTJK::preiterations()
 
     cuest_common::freeWorkspace(temporaryPairListWorkspace);
     CHECK_CUEST(cuestParametersDestroy(CUEST_AOPAIRLIST_PARAMETERS, pair_params));
+
+    if (direct_) {
+        cuestDirectIntPlanParameters_t direct_params;
+        CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTINTPLAN_PARAMETERS, reinterpret_cast<void**>(&direct_params)));
+
+        // Same exchange operator as the DF plan below: alpha / r + beta erf(omega r) / r
+        double exchange_fraction = omega_alpha_;
+        double lrc_exchange_fraction = omega_beta_;
+        double lr_exchange_omega = omega_;
+        CHECK_CUEST(cuestParametersConfigure(
+            CUEST_DIRECTINTPLAN_PARAMETERS,
+            direct_params,
+            CUEST_DIRECTINTPLAN_PARAMETERS_EXCHANGE_FRACTION,
+            &exchange_fraction,
+            sizeof(double)));
+        CHECK_CUEST(cuestParametersConfigure(
+            CUEST_DIRECTINTPLAN_PARAMETERS,
+            direct_params,
+            CUEST_DIRECTINTPLAN_PARAMETERS_LRC_EXCHANGE_FRACTION,
+            &lrc_exchange_fraction,
+            sizeof(double)));
+        CHECK_CUEST(cuestParametersConfigure(
+            CUEST_DIRECTINTPLAN_PARAMETERS,
+            direct_params,
+            CUEST_DIRECTINTPLAN_PARAMETERS_LRC_EXCHANGE_OMEGA,
+            &lr_exchange_omega,
+            sizeof(double)));
+
+        CHECK_CUEST(cuestDirectIntPlanCreateWorkspaceQuery(cuest_handle,
+            cuest_primary_basis_, cuest_pair_list_,
+            direct_params, persistentWorkspaceDescriptor, temporaryWorkspaceDescriptor, nullptr));
+
+        cuest_directint_plan_ws_ptr_ = cuest_common::allocateWorkspace(persistentWorkspaceDescriptor);
+        cuestWorkspace_t* temporaryDirectIntPlanWorkspace = cuest_common::allocateWorkspace(temporaryWorkspaceDescriptor);
+
+        CHECK_CUEST(cuestDirectIntPlanCreate(cuest_handle,
+            cuest_primary_basis_, cuest_pair_list_,
+            direct_params, cuest_directint_plan_ws_ptr_, temporaryDirectIntPlanWorkspace, &cuest_direct_plan_));
+
+        cuest_common::freeWorkspace(temporaryDirectIntPlanWorkspace);
+        CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTINTPLAN_PARAMETERS, direct_params));
+
+        free(persistentWorkspaceDescriptor);
+        free(temporaryWorkspaceDescriptor);
+
+        // The direct kernels run in native FP64 regardless; the math mode is global and also governs later DF work
+        if (!options_.get_bool("CUEST_MIXED_PRECISION")) {
+            CHECK_CUEST(cuestSetMathMode(cuest_handle, CUEST_NATIVE_FP64_MATH_MODE));
+        }
+
+        initialized_ = true;
+        return;
+    }
 
     // DF Int Plan List
     cuestDFIntPlanParameters_t dfint_params;
@@ -203,6 +263,15 @@ void cuESTJK::destroy_cuest_objects() {
         CHECK_CUEST(cuestDFIntPlanDestroy(cuest_df_plan_));
         cuest_df_plan_ = nullptr;
     }
+    // the direct plan is invalid once the pair list is destroyed, so it goes first
+    if (cuest_direct_plan_) {
+        CHECK_CUEST(cuestDirectIntPlanDestroy(cuest_direct_plan_));
+        cuest_direct_plan_ = nullptr;
+    }
+    if (cuest_directint_plan_ws_ptr_) {
+        cuest_common::freeWorkspace(cuest_directint_plan_ws_ptr_);
+        cuest_directint_plan_ws_ptr_ = nullptr;
+    }
     if (cuest_pair_list_) {
         CHECK_CUEST(cuestAOPairListDestroy(cuest_pair_list_));
         cuest_pair_list_ = nullptr;
@@ -230,7 +299,16 @@ size_t cuESTJK::memory_estimate() {
 }
 
 void cuESTJK::print_header() const {
-    if (print_) {
+    if (print_ && direct_) {
+        outfile->Printf("  ==> cuESTJK: GPU-Accelerated Exact (Direct) J/K Matrices <==\n\n");
+        outfile->Printf("    J tasked:              %11s\n", (do_J_ ? "Yes" : "No"));
+        outfile->Printf("    K tasked:              %11s\n", (do_K_ ? "Yes" : "No"));
+        outfile->Printf("    wK tasked:             %11s\n", (do_wK_ ? "Yes" : "No"));
+        if (do_wK_)
+        outfile->Printf("    Omega:                 %11.3E\n", omega_);
+        outfile->Printf("    Threshold PQ:          %11.1E\n", pq_threshold_);
+        outfile->Printf("\n");
+    } else if (print_) {
         outfile->Printf("  ==> cuESTJK: GPU-Accelerated Density-Fitted J/K Matrices <==\n\n");
         outfile->Printf("    J tasked:              %11s\n", (do_J_ ? "Yes" : "No"));
         outfile->Printf("    K tasked:              %11s\n", (do_K_ ? "Yes" : "No"));
@@ -243,7 +321,66 @@ void cuESTJK::print_header() const {
     }
 }
 
+void cuESTJK::compute_JK_direct() {
+    // J = sum_rs (pq|rs) D_rs and K_pr = sum_qs (pq|rs) D_qs from four-center integrals. The direct exchange build
+    // takes the density itself and requires it to be symmetric.
+    if (do_K_ && !lr_symmetric_) {
+        throw PSIEXCEPTION("cuESTJK: the direct exchange build needs symmetric densities (C_left == C_right).");
+    }
+
+    int nbf = primary_->nbf();
+    size_t nbf2_bytes = static_cast<size_t>(nbf) * nbf * sizeof(double);
+
+    double* d_D = nullptr;
+    double* d_JK = nullptr;
+    CHECK_CUDA(cudaMalloc(reinterpret_cast<void**>(&d_D), nbf2_bytes));
+    CHECK_CUDA(cudaMalloc(reinterpret_cast<void**>(&d_JK), nbf2_bytes));
+
+    cuestDirectCoulombComputeParameters_t j_params = nullptr;
+    cuestDirectSymmetricExchangeComputeParameters_t k_params = nullptr;
+    cuestWorkspaceDescriptor_t j_desc{}, k_desc{}, total_desc{};
+    if (do_J_) {
+        CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&j_params)));
+        CHECK_CUEST(cuestDirectCoulombComputeWorkspaceQuery(
+            cuest_handle, cuest_direct_plan_, j_params, &j_desc, 1, d_D, d_JK));
+    }
+    if (do_K_) {
+        CHECK_CUEST(cuestParametersCreate(CUEST_DIRECTSYMMETRICEXCHANGECOMPUTE_PARAMETERS,
+                                          reinterpret_cast<void**>(&k_params)));
+        CHECK_CUEST(cuestDirectSymmetricExchangeComputeWorkspaceQuery(
+            cuest_handle, cuest_direct_plan_, k_params, &k_desc, 1, d_D, d_JK));
+    }
+    total_desc.hostBufferSizeInBytes = std::max(j_desc.hostBufferSizeInBytes, k_desc.hostBufferSizeInBytes);
+    total_desc.deviceBufferSizeInBytes = std::max(j_desc.deviceBufferSizeInBytes, k_desc.deviceBufferSizeInBytes);
+    cuestWorkspace_t* temporaryJKWorkspace = cuest_common::allocateWorkspace(&total_desc);
+
+    for (size_t N = 0; N < D_ao_.size(); N++) {
+        CHECK_CUDA(cudaMemcpy(d_D, D_ao_[N]->get_pointer(), nbf2_bytes, cudaMemcpyHostToDevice));
+        if (do_J_) {
+            CHECK_CUEST(cuestDirectCoulombCompute(
+                cuest_handle, cuest_direct_plan_, j_params, temporaryJKWorkspace, 1, d_D, d_JK));
+            CHECK_CUDA(cudaMemcpy(J_ao_[N]->get_pointer(), d_JK, nbf2_bytes, cudaMemcpyDeviceToHost));
+        }
+        if (do_K_) {
+            CHECK_CUEST(cuestDirectSymmetricExchangeCompute(
+                cuest_handle, cuest_direct_plan_, k_params, temporaryJKWorkspace, 1, d_D, d_JK));
+            CHECK_CUDA(cudaMemcpy(K_ao_[N]->get_pointer(), d_JK, nbf2_bytes, cudaMemcpyDeviceToHost));
+        }
+    }
+
+    cuest_common::freeWorkspace(temporaryJKWorkspace);
+    if (j_params) CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTCOULOMBCOMPUTE_PARAMETERS, j_params));
+    if (k_params) CHECK_CUEST(cuestParametersDestroy(CUEST_DIRECTSYMMETRICEXCHANGECOMPUTE_PARAMETERS, k_params));
+    CHECK_CUDA(cudaFree(d_D));
+    CHECK_CUDA(cudaFree(d_JK));
+}
+
 void cuESTJK::compute_JK() {
+    if (direct_) {
+        compute_JK_direct();
+        return;
+    }
+
     using clock = std::chrono::high_resolution_clock;
     auto t_total_start = clock::now();
  

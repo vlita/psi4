@@ -150,6 +150,14 @@ std::shared_ptr<JK> JK::build_JK(std::shared_ptr<BasisSet> primary, std::shared_
         jk->set_condition(options.get_double("DF_FITTING_CONDITION"));
 
         return jk;
+    } else if (jk_type == "DIRECT" && options.get_bool("USE_CUEST")) {
+        // Exact J/K from four-center integrals; no auxiliary basis
+        auto jk = std::make_shared<cuESTJK>(primary, auxiliary, options, true);
+        if (options["PRINT"].has_changed()) jk->set_print(options.get_int("PRINT"));
+        if (options["DEBUG"].has_changed()) jk->set_debug(options.get_int("DEBUG"));
+        if (options["BENCH"].has_changed()) jk->set_bench(options.get_int("BENCH"));
+
+        return jk;
 #endif
 
     } else if (jk_type == "DISK_DF") {
