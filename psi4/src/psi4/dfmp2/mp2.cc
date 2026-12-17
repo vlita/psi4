@@ -2273,8 +2273,26 @@ void RDFMP2::solve_z_vector_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const do
 
     // eq. (163)
     auto hessian_vector = [&](const double* x, double* out) {
-        // left[i, m] = sum_a x[a, i] C_vir[a, m]
-        C_DGEMM_CUBLAS(cublas_handle, true, false, nocc, nao, nvir, 1.0, x, 0, nocc, d_Cvir, 0, nao, 0.0, left, nao);
+        // The exact J/K builds screen quartets by density-weighted Schwarz bounds against an absolute threshold, so
+        // they are not exactly linear in D, and the error relative to the product grows as the CG vectors shrink.
+        // The density is therefore built from the unit vector x / |x| and the two-electron part scaled back by |x|,
+        //     C_vir G(D(x)) C_occ^T = |x| C_vir G(D(x / |x|)) C_occ^T,
+        // which keeps the screening error at a fixed fraction of the product. The DF builds are exactly linear and
+        // are left as they are.
+        double x_scale = 1.0;
+        if (jk_ints->exact_jk()) {
+            C_DDOT_CUBLAS(cublas_handle, nvo, x, 0, 1, x, 0, 1, &x_scale);
+            x_scale = std::sqrt(x_scale);
+            if (x_scale == 0.0) {
+                // A 0 = 0
+                CHECK_CUDA(cudaMemset(out, 0, sizeof(double) * nvo));
+                return;
+            }
+        }
+
+        // left[i, m] = sum_a x[a, i] C_vir[a, m] / x_scale
+        C_DGEMM_CUBLAS(cublas_handle, true, false, nocc, nao, nvir, 1.0 / x_scale, x, 0, nocc, d_Cvir, 0, nao, 0.0, left,
+                       nao);
         // D = left^T C_occ = C_vir^T x C_occ
         C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, 1.0, left, 0, nao, d_Cocc, 0, nao, 0.0, D, nao);
         symmetrize(nao, 0.5, D, D_sym);
@@ -2297,9 +2315,10 @@ void RDFMP2::solve_z_vector_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const do
             C_DAXPY_CUBLAS(cublas_handle, nao * nao, -1.0, D, 1, J, 1);
         }
 
-        // out = C_vir J C_occ^T + (eps_a - eps_i) x
+        // out = x_scale C_vir J C_occ^T + (eps_a - eps_i) x
         C_DGEMM_CUBLAS(cublas_handle, false, false, nvir, nao, nao, 1.0, d_Cvir, 0, nao, J, 0, nao, 0.0, scratch, nao);
-        C_DGEMM_CUBLAS(cublas_handle, false, true, nvir, nocc, nao, 1.0, scratch, 0, nao, d_Cocc, 0, nao, 0.0, out, nocc);
+        C_DGEMM_CUBLAS(cublas_handle, false, true, nvir, nocc, nao, x_scale, scratch, 0, nao, d_Cocc, 0, nao, 0.0, out,
+                       nocc);
         apply_denominator(nvir, nocc, false, 1.0, 1.0, eps_occ, eps_vir, x, out, stream_handle);
     };
 
