@@ -1864,6 +1864,8 @@ void RDFMP2::form_Pab_cuest(cuESTMOInts& ri_ints, const double* d_C, const doubl
     int nao = basisset_->nbf();
     int natom = molecule_->natom();
     size_t naux = ribasis_->nbf();
+    // BENCH > 0 synchronizes the device around the nested timers (off by default: it serializes the stream)
+    bool bench = options_.get_int("BENCH") > 0;
 
     const double* eps_aocc = d_eps + nfocc;
     const double* eps_avir = d_eps + nocc;
@@ -1936,8 +1938,9 @@ void RDFMP2::form_Pab_cuest(cuESTMOInts& ri_ints, const double* d_C, const doubl
         }
 
         // gamma3 is final for i in this block
-        // The nested timers synchronize at both ends, so queued GEMMs are charged to the step that issued them
-        CHECK_CUDA(cudaDeviceSynchronize());
+        // With BENCH set, the nested timers synchronize at both ends, so queued GEMMs are charged to the step
+        // that issued them
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
         timer_on("DFMP2 cuEST Lagrangian");
         timer_on("DFMP2 cuEST W_I 181-183");
         for (size_t A = 0; A < naux; A++) {
@@ -1958,7 +1961,7 @@ void RDFMP2::form_Pab_cuest(cuESTMOInts& ri_ints, const double* d_C, const doubl
             C_DGEMM_CUBLAS(cublas_handle, true, false, nvir, navir, ni,
                 -2.0, B_ov_A, (nfocc + istart) * nvir, nvir, gamma3_A, 0, navir, 1.0, W_I_ab, nvir);
         }
-        CHECK_CUDA(cudaDeviceSynchronize());
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
         timer_off("DFMP2 cuEST W_I 181-183");
         timer_off("DFMP2 cuEST Lagrangian");
 
@@ -1971,7 +1974,7 @@ void RDFMP2::form_Pab_cuest(cuESTMOInts& ri_ints, const double* d_C, const doubl
         ri_ints.compute_3c_derivative({(uint64_t)ni}, {(uint64_t)navir}, C_aocc + (size_t)istart * nao, C_avir,
                                       gamma3, G_block);
         C_DAXPY_CUBLAS(cublas_handle, natom * 3, 1.0, G_block, 1, G_ri, 1);
-        CHECK_CUDA(cudaDeviceSynchronize());
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
         timer_off("DFMP2 cuEST MO Deriv Ints");
     }
 
@@ -2007,6 +2010,8 @@ void RDFMP2::form_Pij_cuest(cuESTMOInts& ri_ints, const double* d_C, const doubl
     int nvir = navir + nfvir;
     int nao = basisset_->nbf();
     size_t naux = ribasis_->nbf();
+    // BENCH > 0 synchronizes the device around the nested timers (off by default: it serializes the stream)
+    bool bench = options_.get_int("BENCH") > 0;
 
     const double* eps_aocc = d_eps + nfocc;
     const double* eps_avir = d_eps + nocc;
@@ -2077,13 +2082,13 @@ void RDFMP2::form_Pij_cuest(cuESTMOInts& ri_ints, const double* d_C, const doubl
         }
 
         // gamma3 is final for a in this block
-        CHECK_CUDA(cudaDeviceSynchronize());
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
         timer_on("DFMP2 cuEST Lagrangian");
 
         // B_vv[Q, b, c] = (Q|b c), b in this block, c any virtual
         timer_on("DFMP2 cuEST B_vv Ints");
         ri_ints.compute_3c_ints({(uint64_t)na}, {(uint64_t)nvir}, C_vir + (size_t)astart * nao, C_vir, B_vv);
-        CHECK_CUDA(cudaDeviceSynchronize());
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
         timer_off("DFMP2 cuEST B_vv Ints");
 
         timer_on("DFMP2 cuEST L 159");
@@ -2097,7 +2102,7 @@ void RDFMP2::form_Pij_cuest(cuESTMOInts& ri_ints, const double* d_C, const doubl
             C_DGEMM_CUBLAS(cublas_handle, true, true, nvir, naocc, na,
                 2.0, B_vv_A, 0, nvir, gamma3_A, 0, na, 1.0, half_L_ai_NS + nfocc, nocc);
         }
-        CHECK_CUDA(cudaDeviceSynchronize());
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
         timer_off("DFMP2 cuEST L 159");
         timer_off("DFMP2 cuEST Lagrangian");
     }
