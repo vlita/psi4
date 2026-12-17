@@ -30,6 +30,11 @@ void block_amplitudes(int nx1, int ny1, int nx2, int ny2, bool swap_outer, const
 // x and y may be the same buffer (in place), since each element is read and written by the same thread.
 void apply_denominator(int nvir, int nocc, bool invert, double alpha, double beta, const double* eps_occ, const double* eps_vir, const double* x, double* y, cudaStream_t stream);
 
+// out[k, c, r] = in[k, r, c] for k < nblocks: each contiguous [nrows, ncols] block of in is transposed into the
+// matching [ncols, nrows] block of out (transpose_blocks in the CUDALibrarySamples mp2-grad-1 kernels).
+// out must be a separate buffer from in.
+void transpose_blocks(size_t nblocks, int nrows, int ncols, const double* in, double* out, cudaStream_t stream);
+
 // matrix[r, c] *= scales[r]
 void scale_rows(int nrows, int ncols, const double* scales, double* matrix, cudaStream_t stream);
 

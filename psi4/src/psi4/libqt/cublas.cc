@@ -59,6 +59,32 @@ void C_DGEMM_CUBLAS(
                 C, ldc));
 }
 
+// Row-major, as C_DGEMM_CUBLAS: C_k = alpha op(A_k) op(B_k) + beta C_k for k < batch, where X_k = X + offx + k strideX
+void C_DGEMM_STRIDED_BATCHED_CUBLAS(
+    cublasHandle_t handle,
+    bool transa, bool transb,
+    int m, int n, int k,
+    double alpha, const double *A, int offa, int lda, long long strideA,
+    const double *B, int offb, int ldb, long long strideB, double beta,
+    double *C, int ldc, long long strideC, int batch
+) {
+
+    double alpha_arg = alpha;
+    double beta_arg = beta;
+
+    // swap argument order as cublas expects column-major buffers
+    CHECK_CUBLAS(cublasDgemmStridedBatched(handle,
+                (transb ? CUBLAS_OP_T : CUBLAS_OP_N),
+                (transa ? CUBLAS_OP_T : CUBLAS_OP_N),
+                n, m, k,
+                &alpha_arg,
+                (B + offb), ldb, strideB,
+                (A + offa), lda, strideA,
+                &beta_arg,
+                C, ldc, strideC,
+                batch));
+}
+
 void C_DGEAM_CUBLAS(
     cublasHandle_t handle,
     bool transa, bool transb,

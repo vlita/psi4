@@ -332,4 +332,38 @@ void make_W(
     make_energy_weighted_P<<<DimGrid, DimBlock, 0, stream>>>(nmo, nocc, eps, P, W);
 }
 
+__global__
+void make_transpose_blocks(
+    long long nblocks,
+    long long nrows,
+    long long ncols,
+    const double* in,
+    double* out
+) {
+    long long row = (long long) blockIdx.y * blockDim.y + threadIdx.y;
+    long long col = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+
+    // gridDim.z is capped at 65535, so the blocks are strided over
+    for (long long block = blockIdx.z; block < nblocks; block += gridDim.z) {
+        if (row < nrows && col < ncols) {
+            out[block * nrows * ncols + col * nrows + row] =
+                in[block * nrows * ncols + row * ncols + col];
+        }
+    }
+}
+
+void transpose_blocks(
+    size_t nblocks,
+    int nrows,
+    int ncols,
+    const double* in,
+    double* out,
+    cudaStream_t stream
+) {
+    unsigned int zblocks = (unsigned int) (nblocks < 65535 ? nblocks : 65535);
+    dim3 DimGrid((ncols + 16 - 1) / 16, (nrows + 16 - 1) / 16, zblocks);
+    dim3 DimBlock(16, 16, 1);
+    make_transpose_blocks<<<DimGrid, DimBlock, 0, stream>>>(nblocks, nrows, ncols, in, out);
+}
+
 #endif // USING_cuEST
