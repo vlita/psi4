@@ -100,7 +100,9 @@ void C_DSCAL_CUBLAS(
 
     double alpha_arg = alpha;
 
-    CHECK_CUBLAS(cublasDscal(handle, n, &alpha_arg, x, incx));
+    CHECK_CUBLAS(cublasDscal(handle, n,
+                &alpha_arg,
+                x, incx));
 }
 
 void C_DCOPY_CUBLAS(
@@ -109,7 +111,9 @@ void C_DCOPY_CUBLAS(
     double *y, int incy
 ) {
 
-    CHECK_CUBLAS(cublasDcopy(handle, n, x, incx, y, incy));
+    CHECK_CUBLAS(cublasDcopy(handle, n,
+                x, incx,
+                y, incy));
 }
 
 void C_DAXPY_CUBLAS(
@@ -120,7 +124,10 @@ void C_DAXPY_CUBLAS(
 
     double alpha_arg = alpha;
 
-    CHECK_CUBLAS(cublasDaxpy(handle, n, &alpha_arg, x, incx, y, incy));
+    CHECK_CUBLAS(cublasDaxpy(handle, n,
+                &alpha_arg,
+                x, incx,
+                y, incy));
 }
 
 } // namespace psi

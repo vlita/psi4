@@ -30,6 +30,8 @@
 
 #ifdef USING_cuEST
 
+#include <algorithm>
+
 #include <cuda_runtime.h>
 
 #include "psi4/libfock/cuESTCommon.h"
@@ -44,11 +46,13 @@
 
 namespace psi {
 
-cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options)
+cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
+                         bool integral_direct)
     : primary_(primary), 
       auxiliary_(auxiliary), 
       pq_threshold_(1.0E-14), 
-      integral_direct_(false)
+      fitting_condition_(1.0E-12),
+      integral_direct_(integral_direct)
 {
     if (!primary_ || !auxiliary_) {
         throw PSIEXCEPTION("cuESTMOInts: primary and auxiliary basis sets must be non-null.");
@@ -58,7 +62,7 @@ cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<Basi
     }
     
     pq_threshold_ = options.get_double("INTS_TOLERANCE");
-    integral_direct_ = options.get_bool("CUEST_INTS_DIRECT"); 
+    fitting_condition_ = options.get_double("DF_FITTING_CONDITION");
     common_init();
 }
 
@@ -117,9 +121,6 @@ void cuESTMOInts::common_init() {
         &temporaryWorkspaceDescriptor,
         nullptr));
 
-    cuest_common::print_memory_row("AO pair list", persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
-                                   temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
-
     cuest_pair_list_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
     cuestWorkspace_t* temporaryPairListWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
 
@@ -144,6 +145,23 @@ void cuESTMOInts::common_init() {
         CUEST_DFINTPLAN_PARAMETERS,
         reinterpret_cast<void**>(&dfint_params)));
 
+    // psi4 fits with J^{-1/2} from Matrix::power, dropping metric eigenvalues below DF_FITTING_CONDITION times the
+    // largest one. MATRIXPOWER with a relative cutoff (FITTING_RELATIVE_CONDITIONING, default 1) is the cuEST
+    // counterpart; the cuEST default is QR with a 1e-12 cutoff.
+    auto fitting_algorithm = CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM_MATRIXPOWER;
+    CHECK_CUEST(cuestParametersConfigure(
+        CUEST_DFINTPLAN_PARAMETERS,
+        dfint_params,
+        CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM,
+        &fitting_algorithm,
+        sizeof(fitting_algorithm)));
+    CHECK_CUEST(cuestParametersConfigure(
+        CUEST_DFINTPLAN_PARAMETERS,
+        dfint_params,
+        CUEST_DFINTPLAN_PARAMETERS_FITTING_CUTOFF,
+        &fitting_condition_,
+        sizeof(double)));
+
     int32_t integral_direct = integral_direct_;
     CHECK_CUEST(cuestParametersConfigure(
         CUEST_DFINTPLAN_PARAMETERS,
@@ -161,9 +179,6 @@ void cuESTMOInts::common_init() {
         &persistentWorkspaceDescriptor,
         &temporaryWorkspaceDescriptor,
         nullptr));
-
-    cuest_common::print_memory_row("DF plan", persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
-                                   temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
 
     // peak memory usage is bound by the allocation of these two workspaces if NOT using integral direct
     cuest_dfint_plan_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
@@ -224,8 +239,6 @@ void cuESTMOInts::compute_3c_ints(const std::vector<uint64_t>& nleft, const std:
         d_Cright,
         d_out));
 
-    cuest_common::print_memory_row("AO->MO transform", 0, temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
-
     // peak memory usage is bound by the allocation of this workspace + the size of the Bia & MO coefficient buffers if using integral direct
     cuestWorkspace_t* temporaryDFMOWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
 
@@ -284,8 +297,6 @@ void cuESTMOInts::compute_3c_derivative(const std::vector<uint64_t>& nleft, cons
         d_tpdm,
         d_grad));
 
-    cuest_common::print_memory_row("MO derivative", 0, temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
-
     cuestWorkspace_t* temporaryWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
 
     CHECK_CUEST(cuestDFMOIntegralsDerivativeCompute(
@@ -304,6 +315,108 @@ void cuESTMOInts::compute_3c_derivative(const std::vector<uint64_t>& nleft, cons
 
     cuest_common::freeWorkspace(temporaryWorkspace);
     CHECK_CUEST(cuestParametersDestroy(CUEST_DFMOINTEGRALSDERIVATIVECOMPUTE_PARAMETERS, params));
+}
+
+namespace {
+// Sized as in scfgrad/jk_grad.cc (query_df_derivative_workspace): the combined query has been short of what Compute
+// needs, so take the larger of it and the separate Coulomb + exchange queries. The buffer pointers may be null when
+// only the size is wanted.
+cuestWorkspaceDescriptor_t jk_derivative_workspace(cuestDFIntPlan_t plan,
+                                                   cuestDFSymmetricDerivativeComputeParameters_t params,
+                                                   const cuestWorkspaceDescriptor_t* variableBufferSize,
+                                                   double density_scale, const double* d_D, double coefficient_scale,
+                                                   const std::vector<uint64_t>& nvec, const double* d_L,
+                                                   double* d_grad) {
+    const uint64_t num_matrices = nvec.size();
+    cuestWorkspaceDescriptor_t combined{}, coulomb{}, exchange{};
+    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
+        cuest_handle, plan, params, variableBufferSize, &combined,
+        density_scale, d_D, coefficient_scale, num_matrices, nvec.data(), d_L, d_grad));
+    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
+        cuest_handle, plan, params, variableBufferSize, &coulomb,
+        density_scale, d_D, 0.0, num_matrices, nvec.data(), d_L, d_grad));
+    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
+        cuest_handle, plan, params, variableBufferSize, &exchange,
+        0.0, d_D, coefficient_scale, num_matrices, nvec.data(), d_L, d_grad));
+    cuestWorkspaceDescriptor_t workspace = combined;
+    workspace.hostBufferSizeInBytes =
+        std::max(combined.hostBufferSizeInBytes, coulomb.hostBufferSizeInBytes + exchange.hostBufferSizeInBytes);
+    workspace.deviceBufferSizeInBytes =
+        std::max(combined.deviceBufferSizeInBytes, coulomb.deviceBufferSizeInBytes + exchange.deviceBufferSizeInBytes);
+    return workspace;
+}
+
+cuestDFSymmetricDerivativeComputeParameters_t jk_derivative_parameters(
+    cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy) {
+    cuestDFSymmetricDerivativeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
+    CHECK_CUEST(cuestParametersConfigure(
+        CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS,
+        params,
+        CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS_MEMORY_POLICY,
+        &policy,
+        sizeof(policy)));
+    return params;
+}
+}  // namespace
+
+size_t cuESTMOInts::query_jk_derivative(double density_scale, double coefficient_scale,
+                                        const std::vector<uint64_t>& nvec,
+                                        cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy) const {
+    cuestDFSymmetricDerivativeComputeParameters_t params = jk_derivative_parameters(policy);
+
+    // same variable buffer as compute_jk_derivative
+    cuestWorkspaceDescriptor_t variableBufferSize;
+    variableBufferSize.hostBufferSizeInBytes = 0;
+    variableBufferSize.deviceBufferSizeInBytes = 2000000000;
+
+    cuestWorkspaceDescriptor_t workspace = jk_derivative_workspace(
+        cuest_df_plan_, params, &variableBufferSize, density_scale, nullptr, coefficient_scale, nvec, nullptr, nullptr);
+
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, params));
+    return workspace.deviceBufferSizeInBytes;
+}
+
+void cuESTMOInts::compute_jk_derivative(double density_scale, const double* d_D, double coefficient_scale,
+                                        const std::vector<uint64_t>& nvec, const double* d_L,
+                                        cuestDFSymmetricDerivativeComputeMemoryPolicy_t policy, double* d_grad) {
+    if (integral_direct() && coefficient_scale != 0.0) {
+        throw PSIEXCEPTION("cuESTMOInts::compute_jk_derivative: the exchange gradient needs cached 3-index integrals; "
+                           "it is not available on an integral-direct plan.");
+    }
+    for (uint64_t n : nvec) {
+        if (n == 0) throw PSIEXCEPTION("cuESTMOInts::compute_jk_derivative: empty coefficient block.");
+    }
+
+    cuestDFSymmetricDerivativeComputeParameters_t params = jk_derivative_parameters(policy);
+
+    // internal scratch for certain intermediates, 2 GB is the documented default.
+    // this does not limit total (on device) memory usage
+    cuestWorkspaceDescriptor_t variableBufferSize;
+    variableBufferSize.hostBufferSizeInBytes = 0;
+    variableBufferSize.deviceBufferSizeInBytes = 2000000000;
+
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor = jk_derivative_workspace(
+        cuest_df_plan_, params, &variableBufferSize, density_scale, d_D, coefficient_scale, nvec, d_L, d_grad);
+
+    cuestWorkspace_t* temporaryWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);
+
+    CHECK_CUEST(cuestDFSymmetricDerivativeCompute(
+        cuest_handle,
+        cuest_df_plan_,
+        params,
+        &variableBufferSize,
+        temporaryWorkspace,
+        density_scale,
+        d_D,
+        coefficient_scale,
+        nvec.size(),
+        nvec.data(),
+        d_L,
+        d_grad));
+
+    cuest_common::freeWorkspace(temporaryWorkspace);
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DFSYMMETRICDERIVATIVECOMPUTE_PARAMETERS, params));
 }
 
 void cuESTMOInts::compute_J(const double* d_D, double* d_J) {
@@ -376,6 +489,77 @@ void cuESTMOInts::compute_K_nonsymmetric(uint64_t nvec, const double* d_Cleft, c
     CHECK_CUEST(cuestParametersDestroy(CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS, params));
 }
 
+size_t cuESTMOInts::query_3c_ints(const std::vector<uint64_t>& nleft, const std::vector<uint64_t>& nright) const {
+    cuestDFMOIntegralsComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
+
+    // same variable buffer as compute_3c_ints
+    cuestWorkspaceDescriptor_t variableBufferSize;
+    variableBufferSize.hostBufferSizeInBytes = 0;
+    variableBufferSize.deviceBufferSizeInBytes = 2000000000;
+
+    // the coefficient and output buffers are optional in the query
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+    CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(
+        cuest_handle, cuest_df_plan_, params, &variableBufferSize, &temporaryWorkspaceDescriptor,
+        (uint64_t)nleft.size(), nleft.data(), nright.data(), nullptr, nullptr, nullptr));
+
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, params));
+    return temporaryWorkspaceDescriptor.deviceBufferSizeInBytes;
+}
+
+size_t cuESTMOInts::query_3c_derivative(const std::vector<uint64_t>& nleft,
+                                        const std::vector<uint64_t>& nright) const {
+    cuestDFMOIntegralsDerivativeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFMOINTEGRALSDERIVATIVECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
+
+    // same variable buffer as compute_3c_derivative
+    cuestWorkspaceDescriptor_t variableBufferSize;
+    variableBufferSize.hostBufferSizeInBytes = 0;
+    variableBufferSize.deviceBufferSizeInBytes = 2000000000;
+
+    // the coefficient, TPDM and gradient buffers are optional in the query
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+    CHECK_CUEST(cuestDFMOIntegralsDerivativeComputeWorkspaceQuery(
+        cuest_handle, cuest_df_plan_, params, &variableBufferSize, &temporaryWorkspaceDescriptor,
+        (uint64_t)nleft.size(), nleft.data(), nright.data(), nullptr, nullptr, nullptr, nullptr));
+
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DFMOINTEGRALSDERIVATIVECOMPUTE_PARAMETERS, params));
+    return temporaryWorkspaceDescriptor.deviceBufferSizeInBytes;
+}
+
+size_t cuESTMOInts::query_J() const {
+    cuestDFCoulombComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
+
+    // the density and output buffers are optional in the query
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+    CHECK_CUEST(cuestDFCoulombComputeWorkspaceQuery(cuest_handle, cuest_df_plan_, params,
+                                                    &temporaryWorkspaceDescriptor, nullptr, nullptr));
+
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DFCOULOMBCOMPUTE_PARAMETERS, params));
+    return temporaryWorkspaceDescriptor.deviceBufferSizeInBytes;
+}
+
+size_t cuESTMOInts::query_K_nonsymmetric(uint64_t nvec) const {
+    cuestDFNonsymmetricExchangeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
+
+    // same variable buffer as compute_K_nonsymmetric
+    cuestWorkspaceDescriptor_t variableBufferSize;
+    variableBufferSize.hostBufferSizeInBytes = 0;
+    variableBufferSize.deviceBufferSizeInBytes = 2000000000;
+
+    // the coefficient and output buffers are optional in the query
+    cuestWorkspaceDescriptor_t temporaryWorkspaceDescriptor;
+    CHECK_CUEST(cuestDFNonsymmetricExchangeComputeWorkspaceQuery(cuest_handle, cuest_df_plan_, params,
+                                                                 &variableBufferSize, &temporaryWorkspaceDescriptor,
+                                                                 1, nvec, nullptr, nullptr, nullptr));
+
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DFNONSYMMETRICEXCHANGECOMPUTE_PARAMETERS, params));
+    return temporaryWorkspaceDescriptor.deviceBufferSizeInBytes;
+}
+
 void cuESTMOInts::build_oe_plan() {
     if (cuest_oe_plan_) return;
 
@@ -393,9 +577,6 @@ void cuESTMOInts::build_oe_plan() {
         &persistentWorkspaceDescriptor,
         &temporaryWorkspaceDescriptor,
         &cuest_oe_plan_));
-
-    cuest_common::print_memory_row("OE plan", persistentWorkspaceDescriptor.deviceBufferSizeInBytes,
-                                   temporaryWorkspaceDescriptor.deviceBufferSizeInBytes);
 
     cuest_oeint_plan_ws_ptr_ = cuest_common::allocateWorkspace(&persistentWorkspaceDescriptor);
     cuestWorkspace_t* temporaryOEIntPlanWorkspace = cuest_common::allocateWorkspace(&temporaryWorkspaceDescriptor);

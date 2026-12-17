@@ -57,8 +57,13 @@
 #include "corr_grad.h"
 
 #ifdef USING_cuEST
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include <cuest.h>
 #include <cublas_v2.h>
@@ -1038,7 +1043,7 @@ void RDFMP2::form_Bia_cuest() {
     cuest_common::print_memory_header();
 
     // Most likely to OOM here (DFIntPlanCreate) if NOT using integral direct
-    cuESTMOInts mo_ints(basisset_, ribasis_, options_);
+    auto mo_ints = std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_, options_.get_bool("CUEST_INTS_DIRECT"));
 
     cuest_common::print_memory_row("Bia buffer", sizeof(double) * naux * naocc * navir, 0);
 
@@ -1060,7 +1065,7 @@ void RDFMP2::form_Bia_cuest() {
     CHECK_CUDA(cudaMemcpy(d_Cavir, CavirT->pointer()[0], sizeof(double) * navir * nao, cudaMemcpyHostToDevice));
 
     // Most likely to OOM here (DFMOIntegralsCompute) if using integral direct
-    mo_ints.compute_3c_ints({naocc}, {navir}, d_Caocc, d_Cavir, Bia_);
+    mo_ints->compute_3c_ints({naocc}, {navir}, d_Caocc, d_Cavir, Bia_);
 
     CHECK_CUDA(cudaFree(d_Caocc));
     CHECK_CUDA(cudaFree(d_Cavir));
@@ -1296,41 +1301,67 @@ void RDFMP2::form_energy_cuest() {
 
 namespace {
 
-double* allocate_device(size_t count) {
-    double* buffer = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &buffer, sizeof(double) * count));
-    return buffer;
-}
-
-double* allocate_device_zeros(size_t count) {
-    double* buffer = allocate_device(count);
-    CHECK_CUDA(cudaMemset(buffer, 0, sizeof(double) * count));
-    return buffer;
-}
-
-// out = alpha (in + in^T) for a square matrix; out must not alias in
+// out = alpha (in + in^T) for a square matrix; out must be a separate buffer from in (no in-place)
 void symmetrize(int n, double alpha, const double* in, double* out) {
     C_DGEAM_CUBLAS(cublas_handle, false, true, n, n, alpha, in, n, alpha, in, n, out, n);
 }
 
-// out [ncols, nrows] = in^T for in [nrows, ncols]; out must not alias in
+// out [ncols, nrows] = in^T for in [nrows, ncols]; out must be a separate buffer from in (no in-place)
 void transpose(int nrows, int ncols, const double* in, double* out) {
     // cuBLAS is column-major, so in looks like [ncols, nrows] to it and out like [nrows, ncols]
     C_DGEAM_CUBLAS(cublas_handle, true, false, nrows, ncols, 1.0, in, ncols, 0.0, nullptr, nrows, out, nrows);
 }
 
+// Largest block width w <= n whose buffers, A w^2 + B w doubles, plus cuEST's temporary workspace for a block of
+// width w (if workspace is given), fit in 90% of the free device memory. The quadratic alone is the one psi4 solves
+// for max_i / max_a in form_Pab / form_Pij, with device memory in place of memory_; the workspace is then fitted by
+// shrinking w.
+int device_block_size(int n, double A, double B, const char* label,
+                      const std::function<size_t(int)>& workspace = nullptr) {
+    size_t free_bytes = 0, total_bytes = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
+    double usable = 0.9 * (double)free_bytes;
+    double doubles = usable / sizeof(double);
+    int w = std::min((int)((-B + std::sqrt(B * B + 4.0 * A * doubles)) / (2.0 * A)), n);
+    if (workspace) {
+        while (w > 0 && sizeof(double) * (A * w * w + B * w) + workspace(w) > usable) {
+            w = (w == 1) ? 0 : w - std::max(1, w / 8);
+        }
+    }
+    if (w <= 0) {
+        throw PSIEXCEPTION(std::string("DFMP2: not enough device memory for the ") + label + " blocks.");
+    }
+    return w;
+}
+
+// {0, w, 2w, ..., n}: the first index of every block of width w, followed by n
+std::vector<int> block_starts(int n, int w) {
+    std::vector<int> starts;
+    for (int s = 0; s < n; s += w) starts.push_back(s);
+    starts.push_back(n);
+    return starts;
+}
+
+// X[A, r, c] = B[A, row0 + r, col0 + c] for r < nrows, c < ncols, with B stored [naux, ld_rows, ld_cols]
+void gather_block(size_t naux, int ld_rows, int ld_cols, int row0, int nrows, int col0, int ncols, const double* B,
+                  double* X) {
+    cudaMemcpy3DParms params = {};
+    params.srcPtr = make_cudaPitchedPtr((void*)B, sizeof(double) * ld_cols, ld_cols, ld_rows);
+    params.srcPos = make_cudaPos(sizeof(double) * col0, row0, 0);
+    params.dstPtr = make_cudaPitchedPtr((void*)X, sizeof(double) * ncols, ncols, nrows);
+    params.dstPos = make_cudaPos(0, 0, 0);
+    params.extent = make_cudaExtent(sizeof(double) * ncols, nrows, naux);
+    params.kind = cudaMemcpyDeviceToDevice;
+    CHECK_CUDA(cudaMemcpy3D(&params));
+}
+
 // out = C^T M C, taking an [nmo, nmo] MO-basis matrix to the AO basis; C is [nmo, nao]
 void mo_to_ao(int nmo, int nao, const double* C, const double* M, double* out) {
-    double* scratch = allocate_device((size_t)nao * nmo);
+    double* scratch = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &scratch, sizeof(double) * (size_t)nao * nmo));
     C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nmo, nmo, 1.0, C, 0, nao, M, 0, nmo, 0.0, scratch, nmo);
     C_DGEMM_CUBLAS(cublas_handle, false, false, nao, nao, nmo, 1.0, scratch, 0, nmo, C, 0, nao, 0.0, out, nao);
     CHECK_CUDA(cudaFree(scratch));
-}
-
-SharedMatrix device_to_gradient(const double* d_G, int natom, const std::string& name) {
-    auto G = std::make_shared<Matrix>(name, natom, 3);
-    CHECK_CUDA(cudaMemcpy(G->pointer()[0], d_G, sizeof(double) * natom * 3, cudaMemcpyDeviceToHost));
-    return G;
 }
 
 }  // namespace
@@ -1350,7 +1381,7 @@ SharedMatrix RDFMP2::compute_gradient() {
         throw PSIEXCEPTION("DFMP2: ECPs are not yet supported by the cuEST gradient.");
     }
     if (external_pot_ || perturb_h_) {
-        throw PSIEXCEPTION("DFMP2: External potentials and perturbations are not supported by the cuEST gradient.");
+        throw PSIEXCEPTION("DFMP2: External potentials and perturbations are not yet supported by the cuEST gradient.");
     }
 
     timer_on("DFMP2 cuEST grad");
@@ -1386,130 +1417,113 @@ void RDFMP2::form_gradient_cuest() {
 
     auto jkbasis = get_basisset("DF_BASIS_SCF");
     size_t naux_ri = ribasis_->nbf();
-    size_t naux_jk = jkbasis->nbf();
-
-    cuest_common::print_memory_header();
 
     // => MO coefficients and orbital energies <= //
 
-    // cuEST needs C as [nmo, nao]
-    auto CT = std::make_shared<Matrix>("C^T", nmo, nao);
+    // cuEST needs C as [nmo, nao]. The four orbital blocks are concatenated rather than taken from
+    // Ca_subset("AO", "ALL"), which sorts by orbital energy and so only gives this ordering for an aufbau reference.
+    SharedMatrix CT = linalg::horzcat({Cfocc_, Caocc_, Cavir_, Cfvir_})->transpose();
     auto eps = std::make_shared<Vector>("eps", nmo);
-    std::vector<std::pair<SharedMatrix, SharedVector>> spaces = {
-        {Cfocc_, eps_focc_}, {Caocc_, eps_aocc_}, {Cavir_, eps_avir_}, {Cfvir_, eps_fvir_}};
     int p = 0;
-    for (const auto& space : spaces) {
-        for (int q = 0; q < space.first->colspi()[0]; q++, p++) {
-            for (int m = 0; m < nao; m++) {
-                CT->set(p, m, space.first->get(m, q));
-            }
-            eps->set(p, space.second->get(q));
+    for (const auto& eps_block : {eps_focc_, eps_aocc_, eps_avir_, eps_fvir_}) {
+        for (int q = 0; q < eps_block->dim(); q++, p++) {
+            eps->set(p, eps_block->get(q));
         }
     }
 
-    cuest_common::print_memory_row("MO coefficients", sizeof(double) * ((size_t)nmo * nao + nmo), 0);
-
-    double* d_C = allocate_device((size_t)nmo * nao);
-    double* d_eps = allocate_device(nmo);
+    double* d_C = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &d_C, sizeof(double) * (size_t)nmo * nao));
+    double* d_eps = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &d_eps, sizeof(double) * nmo));
     CHECK_CUDA(cudaMemcpy(d_C, CT->pointer()[0], sizeof(double) * nmo * nao, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_eps, eps->pointer(), sizeof(double) * nmo, cudaMemcpyHostToDevice));
 
     const double* d_Cocc = d_C;
-    const double* d_Cvir = d_C + (size_t)nocc * nao;
 
     // => Fitted MO integrals in the RI basis <= //
 
-    // The occ-occ, occ-vir and vir-vir blocks go in as one batched transform so the AO three-center integrals are
-    // traversed once, and come back packed back to back. The ov and vv blocks span all virtuals, frozen ones
-    // included: the amplitudes only use the active virtuals, but the Lagrangian needs the rest (Aikens 159, 182).
+    // The occ-occ and occ-vir blocks go in as one batched transform so the AO three-center integrals are traversed
+    // once, and come back packed back to back. The occ-vir block spans all virtuals, frozen ones included: the
+    // amplitudes only use the active virtuals, but the Lagrangian needs the rest (Aikens 159, 182). The vir-vir block
+    // is never formed whole; form_Pij_cuest builds it one virtual block at a time.
     timer_on("DFMP2 cuEST MO Ints");
 
-    auto mo_ints_ri = std::make_unique<cuESTMOInts>(basisset_, ribasis_, options_);
+    auto mo_ints_ri =
+        std::make_shared<cuESTMOInts>(basisset_, ribasis_, options_, options_.get_bool("CUEST_INTS_DIRECT"));
+    check_gradient_memory_cuest(*mo_ints_ri, false);
 
-    size_t B_ri_size = naux_ri * ((size_t)nocc * nocc + (size_t)nocc * nvir + (size_t)nvir * nvir);
-    cuest_common::print_memory_row("B (RI)", sizeof(double) * B_ri_size,
-                                   sizeof(double) * (size_t)(3 * nocc + 3 * nvir) * nao);
+    size_t B_ri_size = naux_ri * ((size_t)nocc * nocc + (size_t)nocc * nvir);
 
-    double* B_ri = allocate_device(B_ri_size);
-    double* C_left = allocate_device((size_t)(2 * nocc + nvir) * nao);
-    double* C_right = allocate_device((size_t)(nocc + 2 * nvir) * nao);
+    double* B_ri = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &B_ri, sizeof(double) * B_ri_size));
+    double* C_left = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &C_left, sizeof(double) * (size_t)2 * nocc * nao));
 
-    // C_left = [C_occ; C_occ; C_vir], C_right = [C_occ; C_vir; C_vir]
+    // C_left = [C_occ; C_occ], and the right coefficients [C_occ; C_vir] are d_C itself
     size_t occ_bytes = sizeof(double) * nocc * nao;
-    size_t vir_bytes = sizeof(double) * nvir * nao;
     CHECK_CUDA(cudaMemcpy(C_left, d_Cocc, occ_bytes, cudaMemcpyDeviceToDevice));
     CHECK_CUDA(cudaMemcpy(C_left + (size_t)nocc * nao, d_Cocc, occ_bytes, cudaMemcpyDeviceToDevice));
-    CHECK_CUDA(cudaMemcpy(C_left + (size_t)2 * nocc * nao, d_Cvir, vir_bytes, cudaMemcpyDeviceToDevice));
-    CHECK_CUDA(cudaMemcpy(C_right, d_Cocc, occ_bytes, cudaMemcpyDeviceToDevice));
-    CHECK_CUDA(cudaMemcpy(C_right + (size_t)nocc * nao, d_Cvir, vir_bytes, cudaMemcpyDeviceToDevice));
-    CHECK_CUDA(cudaMemcpy(C_right + (size_t)(nocc + nvir) * nao, d_Cvir, vir_bytes, cudaMemcpyDeviceToDevice));
 
-    mo_ints_ri->compute_3c_ints({(uint64_t)nocc, (uint64_t)nocc, (uint64_t)nvir},
-                                {(uint64_t)nocc, (uint64_t)nvir, (uint64_t)nvir}, C_left, C_right, B_ri);
+    mo_ints_ri->compute_3c_ints({(uint64_t)nocc, (uint64_t)nocc}, {(uint64_t)nocc, (uint64_t)nvir}, C_left, d_C,
+                                B_ri);
 
     CHECK_CUDA(cudaFree(C_left));
-    CHECK_CUDA(cudaFree(C_right));
 
     const double* B_oo = B_ri;
     const double* B_ov = B_oo + naux_ri * nocc * nocc;
-    const double* B_vv = B_ov + naux_ri * nocc * nvir;
 
     timer_off("DFMP2 cuEST MO Ints");
 
-    // => Amplitudes and the correlation density <= //
+    // => Amplitudes, the correlation density, the Lagrangian and the RI derivative <= //
 
+    // gamma3 is never stored whole: each amplitude pass finishes it one block at a time, and every block is used
+    // at once by the terms that block can feed. The occupied pass takes 171, 181, 182 and 183; the virtual pass,
+    // which forms the amplitudes again anyway for P_ij, rebuilds gamma3 by virtual blocks for 159.
     timer_on("DFMP2 cuEST Amplitudes");
 
-    cuest_common::print_memory_row("gamma3 (RI)", sizeof(double) * naux_ri * naocc * navir, 0);
+    double* P_ij = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &P_ij, sizeof(double) * (size_t)naocc * naocc));
+    CHECK_CUDA(cudaMemset(P_ij, 0, sizeof(double) * (size_t)naocc * naocc));
+    double* P_ab = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &P_ab, sizeof(double) * (size_t)navir * navir));
+    CHECK_CUDA(cudaMemset(P_ab, 0, sizeof(double) * (size_t)navir * navir));
+    double* W_I_ij = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &W_I_ij, sizeof(double) * (size_t)nocc * nocc));
+    CHECK_CUDA(cudaMemset(W_I_ij, 0, sizeof(double) * (size_t)nocc * nocc));
+    double* W_I_ab = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &W_I_ab, sizeof(double) * (size_t)nvir * nvir));
+    CHECK_CUDA(cudaMemset(W_I_ab, 0, sizeof(double) * (size_t)nvir * nvir));
+    double* half_L_ai_NS = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &half_L_ai_NS, sizeof(double) * (size_t)nvir * nocc));
+    CHECK_CUDA(cudaMemset(half_L_ai_NS, 0, sizeof(double) * (size_t)nvir * nocc));
+    double* half_W_I_ai = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &half_W_I_ai, sizeof(double) * (size_t)nvir * nocc));
+    CHECK_CUDA(cudaMemset(half_W_I_ai, 0, sizeof(double) * (size_t)nvir * nocc));
+    double* G_ri = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &G_ri, sizeof(double) * (size_t)natom * 3));
+    CHECK_CUDA(cudaMemset(G_ri, 0, sizeof(double) * (size_t)natom * 3));
 
-    double* P_ij = allocate_device_zeros((size_t)naocc * naocc);
-    double* P_ab = allocate_device_zeros((size_t)navir * navir);
-    double* gamma3_ri = allocate_device_zeros(naux_ri * naocc * navir);
+    form_Pab_cuest(*mo_ints_ri, d_C, B_oo, B_ov, d_eps, P_ab, W_I_ij, W_I_ab, half_W_I_ai, G_ri);
+    form_Pij_cuest(*mo_ints_ri, d_C, B_ov, d_eps, P_ij, half_L_ai_NS);
 
-    form_correlation_intermediates_cuest(B_ov, d_eps, P_ij, P_ab, gamma3_ri);
-
-    timer_off("DFMP2 cuEST Amplitudes");
-
-    timer_on("DFMP2 cuEST Lagrangian");
-
-    double* W_I_ij = allocate_device_zeros((size_t)nocc * nocc);
-    double* W_I_ab = allocate_device_zeros((size_t)nvir * nvir);
-    double* half_L_ai_NS = allocate_device_zeros((size_t)nvir * nocc);
-    double* half_W_I_ai = allocate_device_zeros((size_t)nvir * nocc);
-
-    form_lagrangian_cuest(B_oo, B_ov, B_vv, gamma3_ri, W_I_ij, W_I_ab, half_L_ai_NS, half_W_I_ai);
-
-    timer_off("DFMP2 cuEST Lagrangian");
-
-    // => Non-separable derivative, taken early so the RI side can be released <= //
-
-    // B_ri's last reader was form_lagrangian_cuest, and gamma3 was final the moment the amplitudes were.
-    // The non-separable TPDM lives entirely in the active occ-vir block. B_ia and B_ai are the same integrals,
-    // so a single (ov) term with the TPDM doubled contributes what contracting both orderings would.
-    timer_on("DFMP2 cuEST MO Deriv Ints");
+    // eq. (159)
+    C_DAXPY_CUBLAS(cublas_handle, nvir * nocc, 1.0, half_W_I_ai, 1, half_L_ai_NS, 1);
 
     CHECK_CUDA(cudaFree(B_ri));
-
-    // gamma3 is not needed after this contraction, so it is doubled in place
-    C_DSCAL_CUBLAS(cublas_handle, naux_ri * naocc * navir, 2.0, gamma3_ri, 1);
-
-    double* G_ri = allocate_device((size_t)natom * 3);
-
-    // eq. (171)
-    mo_ints_ri->compute_3c_derivative({(uint64_t)naocc}, {(uint64_t)navir}, d_C + (size_t)nfocc * nao, d_Cvir,
-                                      gamma3_ri, G_ri);
-
-    CHECK_CUDA(cudaFree(gamma3_ri));
+    // Release the RI plan before the JK one is built; reset() belongs to the shared_ptr, hence the "."
     mo_ints_ri.reset();
 
-    timer_off("DFMP2 cuEST MO Deriv Ints");
+    timer_off("DFMP2 cuEST Amplitudes");
 
     // => Orbital relaxation <= //
 
     timer_on("DFMP2 cuEST Lagrangian");
 
-    double* P_unrelaxed = allocate_device_zeros((size_t)nmo * nmo);
-    double* scratch_mo = allocate_device((size_t)nmo * nmo);
+    double* P_unrelaxed = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &P_unrelaxed, sizeof(double) * (size_t)nmo * nmo));
+    CHECK_CUDA(cudaMemset(P_unrelaxed, 0, sizeof(double) * (size_t)nmo * nmo));
+    double* scratch_mo = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &scratch_mo, sizeof(double) * (size_t)nmo * nmo));
 
     // eq. (177)
     symmetrize(naocc, 1.0, P_ij, scratch_mo);
@@ -1521,48 +1535,38 @@ void RDFMP2::form_gradient_cuest() {
     CHECK_CUDA(cudaFree(P_ij));
     CHECK_CUDA(cudaFree(P_ab));
 
-    // Write a small host block into P_unrelaxed at (row, col), and its transpose at (col, row)
-    auto scatter_host_block = [&](SharedMatrix block, int row, int col) {
-        int nrows = block->rowspi()[0];
-        int ncols = block->colspi()[0];
-        double* d_block = allocate_device((size_t)nrows * ncols);
-        CHECK_CUDA(cudaMemcpy(d_block, block->pointer()[0], sizeof(double) * nrows * ncols, cudaMemcpyHostToDevice));
-        scatter_block(nrows, ncols, nmo, 1.0, d_block, P_unrelaxed + (size_t)row * nmo + col, stream_handle);
-        transpose(nrows, ncols, d_block, scratch_mo);
+    // A frozen-active block of P_unrelaxed is a slice of a W_I block divided by an orbital energy difference,
+    //     P[r, c] = W_I[r, c] / (eps[r] - eps[c]),   r frozen, c active,
+    // so no iteration is needed. The slice is copied out contiguously, divided in place by apply_denominator (whose
+    // "vir" energies index the rows and "occ" energies the columns), and written at (row, col) and transposed at
+    // (col, row). Everything stays on the device.
+    auto scatter_frozen_block = [&](int nrows, int ncols, const double* W_slice, int ld_W, const double* eps_rows,
+                                    const double* eps_cols, int row, int col) {
+        double* block = nullptr;
+        CHECK_CUDA(cudaMalloc((void**) &block, sizeof(double) * (size_t)nrows * ncols));
+        CHECK_CUDA(cudaMemcpy2D(block, sizeof(double) * ncols, W_slice, sizeof(double) * ld_W, sizeof(double) * ncols,
+                                nrows, cudaMemcpyDeviceToDevice));
+        apply_denominator(nrows, ncols, true, 1.0, 0.0, eps_cols, eps_rows, block, block, stream_handle);
+        scatter_block(nrows, ncols, nmo, 1.0, block, P_unrelaxed + (size_t)row * nmo + col, stream_handle);
+        transpose(nrows, ncols, block, scratch_mo);
         scatter_block(ncols, nrows, nmo, 1.0, scratch_mo, P_unrelaxed + (size_t)col * nmo + row, stream_handle);
-        CHECK_CUDA(cudaFree(d_block));
+        CHECK_CUDA(cudaFree(block));
     };
 
     if (nfocc) {
-        // Core-active block, P_Ki = 2 / (eps_i - eps_K) sum_jab T_ij^ab (Ka|jb).
-        // The sum is the K row of -W_I_ij (eq. 181), so no iteration is needed.
-        auto W_I_ij_h = std::make_shared<Matrix>("W_I_ij", nocc, nocc);
-        CHECK_CUDA(cudaMemcpy(W_I_ij_h->pointer()[0], W_I_ij, sizeof(double) * nocc * nocc, cudaMemcpyDeviceToHost));
-
         // eq. (176)
-        auto P_Ki = std::make_shared<Matrix>("P_Ki", nfocc, naocc);
-        for (int K = 0; K < nfocc; K++) {
-            for (int i = 0; i < naocc; i++) {
-                P_Ki->set(K, i, -W_I_ij_h->get(K, nfocc + i) / (eps->get(nfocc + i) - eps->get(K)));
-            }
-        }
-        scatter_host_block(P_Ki, 0, nfocc);
+        // Core-active block, P_Ki = 2 / (eps_i - eps_K) sum_jab T_ij^ab (Ka|jb) = W_I_ij[K, i] / (eps_K - eps_i),
+        // since the sum is the K row of -W_I_ij (eq. 181)
+        scatter_frozen_block(nfocc, naocc, W_I_ij + nfocc, nocc, d_eps, d_eps + nfocc, 0, nfocc);
     }
 
     if (nfvir) {
-        // Frozen virtual-active block, P_Ca = 2 / (eps_a - eps_C) sum_ijb T_ij^ab (iC|jb).
-        // The sum is the C row of -W_I_ab (eq. 182, whose b runs over all virtuals), so no iteration is needed.
-        auto W_I_ab_h = std::make_shared<Matrix>("W_I_ab", nvir, nvir);
-        CHECK_CUDA(cudaMemcpy(W_I_ab_h->pointer()[0], W_I_ab, sizeof(double) * nvir * nvir, cudaMemcpyDeviceToHost));
-
         // eq. (179)
-        auto P_Ca = std::make_shared<Matrix>("P_Ca", nfvir, navir);
-        for (int C = 0; C < nfvir; C++) {
-            for (int a = 0; a < navir; a++) {
-                P_Ca->set(C, a, -W_I_ab_h->get(navir + C, a) / (eps->get(nocc + a) - eps->get(nocc + navir + C)));
-            }
-        }
-        scatter_host_block(P_Ca, nocc + navir, nocc);
+        // Frozen virtual-active block, P_Ca = 2 / (eps_a - eps_C) sum_ijb T_ij^ab (iC|jb)
+        //                                   = W_I_ab[C, a] / (eps_C - eps_a),
+        // since the sum is the C row of -W_I_ab (eq. 182, whose first index runs over all virtuals)
+        scatter_frozen_block(nfvir, navir, W_I_ab + (size_t)navir * nvir, nvir, d_eps + nocc + navir, d_eps + nocc,
+                             nocc + navir, nocc);
     }
 
     // Only the OPDM was requested, and it should not be relaxed
@@ -1583,14 +1587,15 @@ void RDFMP2::form_gradient_cuest() {
     }
 
     // From here on, the J/K builds and the separable TPDM use the SCF's own fitting basis
-    auto mo_ints_jk = std::make_unique<cuESTMOInts>(basisset_, jkbasis, options_);
+    // Always cached: the J/K builds below need exchange, which an integral-direct plan cannot do
+    auto mo_ints_jk = std::make_shared<cuESTMOInts>(basisset_, jkbasis, options_, false);
+    check_gradient_memory_cuest(*mo_ints_jk, true);
 
-    double* P_ao = allocate_device((size_t)nao * nao);
-    double* half_L_ai = allocate_device((size_t)nvir * nocc);
+    double* half_L_ai = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &half_L_ai, sizeof(double) * (size_t)nvir * nocc));
 
     // eq. (159)
-    mo_to_ao(nmo, nao, d_C, P_unrelaxed, P_ao);
-    form_fock_response_cuest(*mo_ints_jk, d_C, P_ao, half_L_ai);
+    form_fock_response_cuest(mo_ints_jk, d_C, P_unrelaxed, half_L_ai);
     // eq. (159)
     C_DAXPY_CUBLAS(cublas_handle, nvir * nocc, 1.0, half_L_ai_NS, 1, half_L_ai, 1);
 
@@ -1608,10 +1613,11 @@ void RDFMP2::form_gradient_cuest() {
     C_DSCAL_CUBLAS(cublas_handle, nvir * nocc, -1.0, half_L_ai, 1);
     double* minus_half_L_ai = half_L_ai;
 
-    double* half_P_ai = allocate_device((size_t)nvir * nocc);
+    double* half_P_ai = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &half_P_ai, sizeof(double) * (size_t)nvir * nocc));
 
     // eq. (163)
-    solve_z_vector_cuest(*mo_ints_jk, d_C, d_eps, minus_half_L_ai, half_P_ai);
+    solve_z_vector_cuest(mo_ints_jk, d_C, d_eps, minus_half_L_ai, half_P_ai);
 
     CHECK_CUDA(cudaFree(minus_half_L_ai));
 
@@ -1639,7 +1645,6 @@ void RDFMP2::form_gradient_cuest() {
         CHECK_CUDA(cudaFree(half_W_I_ai));
         CHECK_CUDA(cudaFree(P_mo));
         CHECK_CUDA(cudaFree(scratch_mo));
-        CHECK_CUDA(cudaFree(P_ao));
         return;
     }
 
@@ -1647,7 +1652,9 @@ void RDFMP2::form_gradient_cuest() {
 
     timer_on("DFMP2 cuEST W");
 
-    double* W_I_mo = allocate_device_zeros((size_t)nmo * nmo);
+    double* W_I_mo = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &W_I_mo, sizeof(double) * (size_t)nmo * nmo));
+    CHECK_CUDA(cudaMemset(W_I_mo, 0, sizeof(double) * (size_t)nmo * nmo));
     // eq. (181)
     scatter_block(nocc, nocc, nmo, 1.0, W_I_ij, W_I_mo, stream_handle);
     // eq. (182)
@@ -1662,14 +1669,19 @@ void RDFMP2::form_gradient_cuest() {
     CHECK_CUDA(cudaFree(W_I_ab));
     CHECK_CUDA(cudaFree(half_W_I_ai));
 
-    double* W_II_mo = allocate_device((size_t)nmo * nmo);
+    double* W_II_mo = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &W_II_mo, sizeof(double) * (size_t)nmo * nmo));
     // eq. (184), (185), (186)
     make_W(nmo, nocc, d_eps, P_mo, W_II_mo, stream_handle);
     C_DSCAL_CUBLAS(cublas_handle, nmo * nmo, -1.0, W_II_mo, 1);
 
-    double* W_I_ao = allocate_device((size_t)nao * nao);
-    double* W_II_ao = allocate_device((size_t)nao * nao);
+    double* W_I_ao = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &W_I_ao, sizeof(double) * (size_t)nao * nao));
+    double* W_II_ao = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &W_II_ao, sizeof(double) * (size_t)nao * nao));
     mo_to_ao(nmo, nao, d_C, W_I_mo, W_I_ao);
+    double* P_ao = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &P_ao, sizeof(double) * (size_t)nao * nao));
     mo_to_ao(nmo, nao, d_C, W_II_mo, W_II_ao);
     mo_to_ao(nmo, nao, d_C, P_mo, P_ao);
 
@@ -1677,78 +1689,54 @@ void RDFMP2::form_gradient_cuest() {
     CHECK_CUDA(cudaFree(W_II_mo));
 
     // p1 = C_occ^T C_occ
-    double* p1 = allocate_device((size_t)nao * nao);
+    double* p1 = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &p1, sizeof(double) * (size_t)nao * nao));
     C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, 1.0, d_Cocc, 0, nao, d_Cocc, 0, nao, 0.0, p1, nao);
 
     // The reference energy-weighted density, W_hf = C_occ^T diag(eps_occ) C_occ
-    double* W_hf = allocate_device((size_t)nao * nao);
-    double* C_occ_scaled = allocate_device((size_t)nocc * nao);
+    double* W_hf = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &W_hf, sizeof(double) * (size_t)nao * nao));
+    double* C_occ_scaled = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &C_occ_scaled, sizeof(double) * (size_t)nocc * nao));
     CHECK_CUDA(cudaMemcpy(C_occ_scaled, d_Cocc, occ_bytes, cudaMemcpyDeviceToDevice));
     scale_rows(nocc, nao, d_eps, C_occ_scaled, stream_handle);
     C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, 1.0, d_Cocc, 0, nao, C_occ_scaled, 0, nao, 0.0, W_hf, nao);
 
     CHECK_CUDA(cudaFree(C_occ_scaled));
 
-    // W_III = -p1 veff(2 P_ao) p1
-    double* P_ao_sym = allocate_device((size_t)nao * nao);
-    double* veff = allocate_device((size_t)nao * nao);
-    double* scratch_ao = allocate_device((size_t)nao * nao);
-    double* W_III_ao = allocate_device((size_t)nao * nao);
+    // W_III = -p1 veff(2 P) p1
+    double* veff = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &veff, sizeof(double) * (size_t)nao * nao));
+    double* scratch_ao = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &scratch_ao, sizeof(double) * (size_t)nao * nao));
+    double* W_III_ao = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &W_III_ao, sizeof(double) * (size_t)nao * nao));
 
-    symmetrize(nao, 1.0, P_ao, P_ao_sym);
-    form_veff_cuest(*mo_ints_jk, P_ao_sym, veff);
+    // scratch_mo = P + P^T, which form_veff_cuest averages back to the symmetric part of 2P
+    symmetrize(nmo, 1.0, P_mo, scratch_mo);
+    form_veff_cuest(mo_ints_jk, d_C, scratch_mo, veff);
     C_DGEMM_CUBLAS(cublas_handle, false, false, nao, nao, nao, 1.0, p1, 0, nao, veff, 0, nao, 0.0, scratch_ao, nao);
     // eq. (187)
     C_DGEMM_CUBLAS(cublas_handle, false, false, nao, nao, nao, -1.0, scratch_ao, 0, nao, p1, 0, nao, 0.0, W_III_ao, nao);
 
-    CHECK_CUDA(cudaFree(P_ao_sym));
     CHECK_CUDA(cudaFree(veff));
 
     timer_off("DFMP2 cuEST W");
 
     // => Two-electron TPDM: reference plus the relaxed-density correction <= //
 
-    timer_on("DFMP2 cuEST MO Ints");
+    double* G_jk = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &G_jk, sizeof(double) * (size_t)natom * 3));
 
-    cuest_common::print_memory_header();
-    cuest_common::print_memory_row("B (JK)", sizeof(double) * naux_jk * nmo * nmo, 0);
+    // eq. (190), (204) through the SCF J/K derivative, without the naux * nmo^2 MO integrals
+    timer_on("DFMP2 cuEST JK Deriv Ints");
 
-    double* B_jk = allocate_device(naux_jk * nmo * nmo);
-    mo_ints_jk->compute_3c_ints({(uint64_t)nmo}, {(uint64_t)nmo}, d_C, d_C, B_jk);
+    form_separable_gradient_cuest(mo_ints_jk, d_C, P_mo, G_jk);
 
-    timer_off("DFMP2 cuEST MO Ints");
-
-    timer_on("DFMP2 cuEST Gamma3");
-
-    double* P_hf_mo = allocate_device_zeros((size_t)nmo * nmo);
-    set_diagonal(nocc, nmo, 2.0, P_hf_mo, stream_handle);
-
-    double* P_total_mo = allocate_device((size_t)nmo * nmo);
-    C_DCOPY_CUBLAS(cublas_handle, nmo * nmo, P_mo, 1, P_total_mo, 1);
-    C_DAXPY_CUBLAS(cublas_handle, nmo * nmo, 0.5, P_hf_mo, 1, P_total_mo, 1);
-
-    // eq. (174); B_jk is overwritten with gamma3
-    form_gamma3_separable_cuest(B_jk, P_total_mo, P_hf_mo, naux_jk);
-    double* gamma3_jk = B_jk;
-
-    CHECK_CUDA(cudaFree(P_hf_mo));
-    CHECK_CUDA(cudaFree(P_total_mo));
     CHECK_CUDA(cudaFree(P_mo));
     CHECK_CUDA(cudaFree(scratch_mo));
 
-    timer_off("DFMP2 cuEST Gamma3");
-
-    // => Contract every piece with the derivative integrals <= //
-
-    timer_on("DFMP2 cuEST MO Deriv Ints");
-
-    double* G_jk = allocate_device((size_t)natom * 3);
-    // eq. (174)
-    mo_ints_jk->compute_3c_derivative({(uint64_t)nmo}, {(uint64_t)nmo}, d_C, d_C, gamma3_jk, G_jk);
-
-    CHECK_CUDA(cudaFree(gamma3_jk));
-
-    timer_off("DFMP2 cuEST MO Deriv Ints");
+    timer_off("DFMP2 cuEST JK Deriv Ints");
 
     timer_on("DFMP2 cuEST 1e Deriv Ints");
 
@@ -1756,7 +1744,8 @@ void RDFMP2::form_gradient_cuest() {
     double* D_total_ao = P_ao;
     C_DAXPY_CUBLAS(cublas_handle, nao * nao, 2.0, p1, 1, D_total_ao, 1);
 
-    double* G_T = allocate_device((size_t)natom * 3);
+    double* G_T = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &G_T, sizeof(double) * (size_t)natom * 3));
     // eq. (24)
     mo_ints_jk->compute_kinetic_derivative(D_total_ao, G_T);
 
@@ -1767,14 +1756,18 @@ void RDFMP2::form_gradient_cuest() {
     }
     Matrix xyz = molecule_->geometry();
 
-    double* d_xyz = allocate_device((size_t)natom * 3);
-    double* d_Z = allocate_device(natom);
+    double* d_xyz = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &d_xyz, sizeof(double) * (size_t)natom * 3));
+    double* d_Z = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &d_Z, sizeof(double) * natom));
     CHECK_CUDA(cudaMemcpy(d_xyz, xyz.pointer()[0], sizeof(double) * natom * 3, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_Z, Z->pointer(), sizeof(double) * natom, cudaMemcpyHostToDevice));
 
     // The basis and charge derivatives come back separately and are simply summed
-    double* G_V_basis = allocate_device((size_t)natom * 3);
-    double* G_V_charge = allocate_device((size_t)natom * 3);
+    double* G_V_basis = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &G_V_basis, sizeof(double) * (size_t)natom * 3));
+    double* G_V_charge = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &G_V_charge, sizeof(double) * (size_t)natom * 3));
     // eq. (24)
     mo_ints_jk->compute_potential_derivative(natom, d_xyz, d_Z, D_total_ao, G_V_basis, G_V_charge);
 
@@ -1788,7 +1781,8 @@ void RDFMP2::form_gradient_cuest() {
     C_DAXPY_CUBLAS(cublas_handle, nao * nao, 1.0, W_III_ao, 1, W_ao, 1);
     symmetrize(nao, 0.5, W_ao, scratch_ao);
 
-    double* G_S = allocate_device((size_t)natom * 3);
+    double* G_S = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &G_S, sizeof(double) * (size_t)natom * 3));
     // eq. (24)
     mo_ints_jk->compute_overlap_derivative(scratch_ao, G_S);
     outfile->Printf("\n");
@@ -1802,16 +1796,23 @@ void RDFMP2::form_gradient_cuest() {
     gradients_["Nuclear"] = SharedMatrix(molecule_->nuclear_repulsion_energy_deriv1(dipole_field_strength_).clone());
     gradients_["Nuclear"]->set_name("Nuclear Gradient");
 
-    gradients_["Core"] = device_to_gradient(G_T, natom, "Core Gradient");
-    gradients_["Core"]->add(device_to_gradient(G_V_basis, natom, "V basis"));
-    gradients_["Core"]->add(device_to_gradient(G_V_charge, natom, "V charge"));
+    size_t grad_bytes = sizeof(double) * natom * 3;
 
-    gradients_["Overlap"] = device_to_gradient(G_S, natom, "Overlap Gradient");
+    // Core = kinetic + both potential parts, summed on the device before the copy back
+    C_DAXPY_CUBLAS(cublas_handle, natom * 3, 1.0, G_V_basis, 1, G_T, 1);
+    C_DAXPY_CUBLAS(cublas_handle, natom * 3, 1.0, G_V_charge, 1, G_T, 1);
+    gradients_["Core"] = std::make_shared<Matrix>("Core Gradient", natom, 3);
+    CHECK_CUDA(cudaMemcpy(gradients_["Core"]->pointer()[0], G_T, grad_bytes, cudaMemcpyDeviceToHost));
+
+    gradients_["Overlap"] = std::make_shared<Matrix>("Overlap Gradient", natom, 3);
+    CHECK_CUDA(cudaMemcpy(gradients_["Overlap"]->pointer()[0], G_S, grad_bytes, cudaMemcpyDeviceToHost));
 
     // As in cuESTJKGrad, the JK-fitted Coulomb and exchange gradients come back as one term
-    gradients_["Coulomb"] = device_to_gradient(G_jk, natom, "Coulomb Gradient");
+    gradients_["Coulomb"] = std::make_shared<Matrix>("Coulomb Gradient", natom, 3);
+    CHECK_CUDA(cudaMemcpy(gradients_["Coulomb"]->pointer()[0], G_jk, grad_bytes, cudaMemcpyDeviceToHost));
 
-    gradients_["Correlation"] = device_to_gradient(G_ri, natom, "Correlation Gradient");
+    gradients_["Correlation"] = std::make_shared<Matrix>("Correlation Gradient", natom, 3);
+    CHECK_CUDA(cudaMemcpy(gradients_["Correlation"]->pointer()[0], G_ri, grad_bytes, cudaMemcpyDeviceToHost));
 
     auto total = std::make_shared<Matrix>("Total Gradient", natom, 3);
     for (const auto& term : gradient_terms) {
@@ -1837,11 +1838,21 @@ void RDFMP2::form_gradient_cuest() {
     CHECK_CUDA(cudaFree(G_V_charge));
     CHECK_CUDA(cudaFree(G_S));
 }
-void RDFMP2::form_correlation_intermediates_cuest(const double* B_ov, const double* d_eps, double* P_ij, double* P_ab,
-                                                  double* gamma3) {
-    // Energy registers
-    double e_os = 0.0;
-    double e_total = 0.0;
+void RDFMP2::form_Pab_cuest(cuESTMOInts& ri_ints, const double* d_C, const double* B_oo, const double* B_ov,
+                            const double* d_eps, double* P_ab, double* W_I_ij, double* W_I_ab, double* half_W_I_ai,
+                            double* G_ri) {
+    // The occupied-block pass of RDFMP2::form_Pab: for every pair of occupied blocks (I, J) the integrals
+    // (ia|jb) with i in I, j in J and a, b over all active virtuals are formed, turned into t and T = 2t - t', and
+    // contracted into P_ab, gamma3 and the energy. Each (I, J) block holds the exchange integrals (ib|ja) as well.
+    // gamma3_I[A, i, a], i in I, only collects contributions from the I block, so it is finished after the J loop.
+    // It is then used by every term that is a sum over its own occupied index or none, all with B_oo / B_ov:
+    //     W_I_ij[p, k]   = -2 sum_Aa B[A, p, a] gamma3[A, k, a]      k in I
+    //     W_I_ab[c, b]   = -2 sum_Ai B[A, i, c] gamma3[A, i, b]      i in I, a partial sum
+    //     half_W_I_ai[a, i] = -2 sum_Ak gamma3[A, k, a] B[A, k, i]  k in I, a partial sum
+    // and the RI derivative, which is linear in gamma3, so the sum over I blocks is a sum of derivative calls.
+    // gamma3 holds active occupied and active virtual indices only. The other index of each contraction runs over
+    // its whole space: all occupied for W_I_ij and half_W_I_ai, all virtuals for W_I_ab. The frozen rows of W_I_ij
+    // and W_I_ab are what give the frozen-core and frozen-virtual densities (176, 179).
 
     // Sizing
     int nfocc = Cfocc_->colspi()[0];
@@ -1850,78 +1861,145 @@ void RDFMP2::form_correlation_intermediates_cuest(const double* B_ov, const doub
     int nfvir = Cfvir_->colspi()[0];
     int nocc = nfocc + naocc;
     int nvir = navir + nfvir;
-    int naux = ribasis_->nbf();
+    int nao = basisset_->nbf();
+    int natom = molecule_->natom();
+    size_t naux = ribasis_->nbf();
+    // BENCH > 0 synchronizes the device around the nested timers (off by default: it serializes the stream)
+    bool bench = options_.get_int("BENCH") > 0;
 
-    int navir2 = navir * navir;
+    const double* eps_aocc = d_eps + nfocc;
+    const double* eps_avir = d_eps + nocc;
+    const double* C_aocc = d_C + (size_t)nfocc * nao;
+    const double* C_avir = d_C + (size_t)nocc * nao;
 
-    // The amplitudes t and T = 2t - t' are o^2v^2, so only the naocc pair blocks sharing the current i are
-    // held, as an (naocc * navir, navir) buffer indexed [j, a, b]. i and j run over the active orbitals only,
-    // while B keeps its full layout, so its offsets use the absolute indices.
-    cuest_common::print_memory_row("amplitudes", 0, sizeof(double) * (2 * (size_t)naocc * navir2 + navir2));
+    // Two B blocks and gamma3_I of naux * (max_i navir), two amplitude blocks of (max_i navir)^2, and the
+    // derivative's workspace for a block of max_i occupieds
+    int max_i = device_block_size(naocc, 2.0 * navir * navir, 3.0 * navir * naux, "P_ab", [&](int w) {
+        return ri_ints.query_3c_derivative({(uint64_t)w}, {(uint64_t)navir});
+    });
+    std::vector<int> i_starts = block_starts(naocc, max_i);
+    size_t nIv = (size_t)max_i * navir;
 
-    double* t = allocate_device((size_t)naocc * navir2);
-    double* T = allocate_device((size_t)naocc * navir2);
-    double* iajb = allocate_device(navir2);
+    double* Bia = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &Bia, sizeof(double) * naux * nIv));
+    double* Bjb = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &Bjb, sizeof(double) * naux * nIv));
+    double* gamma3 = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &gamma3, sizeof(double) * naux * nIv));
+    double* I = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &I, sizeof(double) * nIv * nIv));
+    double* T = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &T, sizeof(double) * nIv * nIv));
+    double* G_block = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &G_block, sizeof(double) * (size_t)natom * 3));
 
-    for (int i = nfocc; i < nocc; i++) {
-        for (int j = nfocc; j < nocc; j++) {
-            double* t_ij = t + (size_t)(j - nfocc) * navir2;
-            double* T_ij = T + (size_t)(j - nfocc) * navir2;
+    double e_ss = 0.0;
+    double e_os = 0.0;
+
+    for (size_t block_i = 0; block_i + 1 < i_starts.size(); block_i++) {
+        int istart = i_starts[block_i];
+        int ni = i_starts[block_i + 1] - istart;
+
+        // Bia[A, i, a] = B[A, nfocc + istart + i, a], active virtuals only
+        gather_block(naux, nocc, nvir, nfocc + istart, ni, 0, navir, B_ov, Bia);
+        // gamma3[A, i, a] for i in this block, packed as [naux, ni, navir]
+        CHECK_CUDA(cudaMemset(gamma3, 0, sizeof(double) * naux * ni * navir));
+
+        for (size_t block_j = 0; block_j + 1 < i_starts.size(); block_j++) {
+            int jstart = i_starts[block_j];
+            int nj = i_starts[block_j + 1] - jstart;
+
+            const double* Bjb_block = Bia;
+            if (block_i != block_j) {
+                gather_block(naux, nocc, nvir, nfocc + jstart, nj, 0, navir, B_ov, Bjb);
+                Bjb_block = Bjb;
+            }
 
             // eq. (144)
-            // For fixed i,j do (i a | j b) = sum_A B[A, i, a] * B[A, j, b], with a and b active
-            C_DGEMM_CUBLAS(cublas_handle, true, false, navir, navir, naux,
-                1.0, B_ov, i * nvir, nocc * nvir, B_ov, j * nvir, nocc * nvir, 0.0, iajb, navir);
+            // I[(i, a), (j, b)] = (i a | j b) = sum_A B[A, i, a] B[A, j, b]
+            C_DGEMM_CUBLAS(cublas_handle, true, false, ni * navir, nj * navir, naux,
+                1.0, Bia, 0, ni * navir, Bjb_block, 0, nj * navir, 0.0, I, nj * navir);
 
-            // eq. (144)
-            // t_ij[a, b] = (i a | j b) / (eps[i] + eps[j] - eps[a] - eps[b])
-            pair_amplitudes_ij(i, j, navir, iajb, d_eps, d_eps + nocc, t_ij, stream_handle);
-            // T_ij[a, b] = 2 t_ij[a, b] - t_ij[b, a]
-            pair_tau(navir, t_ij, T_ij, stream_handle);
-
-            // eq. (1)
-            // E = sum_ijab (i a | j b) T_ij[a, b], of which sum_ijab (i a | j b) t_ij[a, b] is opposite-spin
-            double os_term = 0.0;
-            double total_term = 0.0;
-            C_DDOT_CUBLAS(cublas_handle, navir2, iajb, 0, 1, t_ij, 0, 1, &os_term);
-            C_DDOT_CUBLAS(cublas_handle, navir2, iajb, 0, 1, T_ij, 0, 1, &total_term);
-            e_os += os_term;
-            e_total += total_term;
+            // eq. (144), eq. (1)
+            // I becomes t, T = 2t - t', and the block's energy is accumulated
+            block_amplitudes(ni, navir, nj, navir, false, eps_aocc + istart, eps_avir, eps_aocc + jstart, eps_avir,
+                             I, T, &e_ss, &e_os, stream_handle);
+            const double* t = I;
 
             // eq. (171)
-            // gamma3[A, i, a] = sum_jb B[A, j, b] T_ij[a, b]
-            C_DGEMM_CUBLAS(cublas_handle, false, true, naux, navir, navir,
-                1.0, B_ov, j * nvir, nocc * nvir, T_ij, 0, navir, 1.0, gamma3 + (i - nfocc) * navir, naocc * navir);
+            // gamma3[A, i, a] += sum_jb B[A, j, b] T[(i, a), (j, b)]
+            C_DGEMM_CUBLAS(cublas_handle, false, true, naux, ni * navir, nj * navir,
+                1.0, Bjb_block, 0, nj * navir, T, 0, nj * navir, 1.0, gamma3, ni * navir);
+
+            // eq. (178)
+            // P_ab += sum_icj t[(i, c), (j, a)] T[(i, c), (j, b)], symmetrized later
+            C_DGEMM_CUBLAS(cublas_handle, true, false, navir, navir, ni * navir * nj,
+                1.0, t, 0, navir, T, 0, navir, 1.0, P_ab, navir);
         }
 
-        // eq. (177)
-        // P_jk -= sum_ab t_ij[a, b] T_ik[a, b], symmetrized later
-        C_DGEMM_CUBLAS(cublas_handle, false, true, naocc, naocc, navir2,
-            -1.0, t, 0, navir2, T, 0, navir2, 1.0, P_ij, naocc);
-        // eq. (178)
-        // P_ab += sum_jc t_ij[c, a] T_ij[c, b], symmetrized later
-        C_DGEMM_CUBLAS(cublas_handle, true, false, navir, navir, naocc * navir,
-            1.0, t, 0, navir, T, 0, navir, 1.0, P_ab, navir);
+        // gamma3 is final for i in this block
+        // With BENCH set, the nested timers synchronize at both ends, so queued GEMMs are charged to the step
+        // that issued them
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
+        timer_on("DFMP2 cuEST Lagrangian");
+        timer_on("DFMP2 cuEST W_I 181-183");
+        for (size_t A = 0; A < naux; A++) {
+            const double* B_oo_A = B_oo + A * nocc * nocc;
+            const double* B_ov_A = B_ov + A * nocc * nvir;
+            const double* gamma3_A = gamma3 + A * ni * navir;
+
+            // eq. (181)
+            // W_I_ij[p, k] += -2 sum_a B[A, p, a] gamma3[A, k, a], p occupied, k in this block, a active
+            C_DGEMM_CUBLAS(cublas_handle, false, true, nocc, ni, navir,
+                -2.0, B_ov_A, 0, nvir, gamma3_A, 0, navir, 1.0, W_I_ij + nfocc + istart, nocc);
+            // eq. (183)
+            // half_W_I_ai[a, i] += -2 sum_k gamma3[A, k, a] B[A, k, i], i occupied, k in this block, a active
+            C_DGEMM_CUBLAS(cublas_handle, true, false, navir, nocc, ni,
+                -2.0, gamma3_A, 0, navir, B_oo_A, (nfocc + istart) * nocc, nocc, 1.0, half_W_I_ai, nocc);
+            // eq. (182)
+            // W_I_ab[c, b] += -2 sum_i B[A, i, c] gamma3[A, i, b], c any virtual, i in this block, b active
+            C_DGEMM_CUBLAS(cublas_handle, true, false, nvir, navir, ni,
+                -2.0, B_ov_A, (nfocc + istart) * nvir, nvir, gamma3_A, 0, navir, 1.0, W_I_ab, nvir);
+        }
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
+        timer_off("DFMP2 cuEST W_I 181-183");
+        timer_off("DFMP2 cuEST Lagrangian");
+
+        // eq. (171)
+        // The non-separable TPDM lives entirely in the active occ-vir block. B_ia and B_ai are the same integrals,
+        // so a single (ov) term with the TPDM doubled contributes what contracting both orderings would. gamma3 is
+        // not needed after this block's derivative, so it is doubled in place.
+        timer_on("DFMP2 cuEST MO Deriv Ints");
+        C_DSCAL_CUBLAS(cublas_handle, naux * ni * navir, 2.0, gamma3, 1);
+        ri_ints.compute_3c_derivative({(uint64_t)ni}, {(uint64_t)navir}, C_aocc + (size_t)istart * nao, C_avir,
+                                      gamma3, G_block);
+        C_DAXPY_CUBLAS(cublas_handle, natom * 3, 1.0, G_block, 1, G_ri, 1);
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
+        timer_off("DFMP2 cuEST MO Deriv Ints");
     }
 
-    CHECK_CUDA(cudaFree(t));
+    CHECK_CUDA(cudaFree(Bia));
+    CHECK_CUDA(cudaFree(Bjb));
+    CHECK_CUDA(cudaFree(gamma3));
+    CHECK_CUDA(cudaFree(I));
     CHECK_CUDA(cudaFree(T));
-    CHECK_CUDA(cudaFree(iajb));
+    CHECK_CUDA(cudaFree(G_block));
 
-    variables_["MP2 SAME-SPIN CORRELATION ENERGY"] = e_total - e_os;
+    variables_["MP2 SAME-SPIN CORRELATION ENERGY"] = e_ss;
     variables_["MP2 OPPOSITE-SPIN CORRELATION ENERGY"] = e_os;
 }
-void RDFMP2::form_lagrangian_cuest(const double* B_oo, const double* B_ov, const double* B_vv, const double* gamma3,
-                                   double* W_I_ij, double* W_I_ab, double* half_L_ai_NS, double* half_W_I_ai) {
-    // Every piece here is a contraction of two fitted quantities, because the amplitudes enter only through gamma3:
-    //     W_I_ij[p,k] = -2 sum_Aa B[A,p,a] gamma3[A,k,a]
-    //     W_I_ab[c,b] = -2 sum_Ai B[A,i,c] gamma3[A,i,b]
-    // which avoids ever touching the o^2v^2 amplitudes again.
+void RDFMP2::form_Pij_cuest(cuESTMOInts& ri_ints, const double* d_C, const double* B_ov, const double* d_eps,
+                            double* P_ij, double* half_L_ai_NS) {
+    // The virtual-block pass of RDFMP2::form_Pij: P_ij needs the amplitudes of every occupied pair at fixed a, b, so
+    // they are formed a second time, now over pairs of virtual blocks (A, B) with all active occupieds. psi4 reads a
+    // transposed copy B(ai|Q) for this; here the blocks are gathered from B_ov in their natural (i, a) order and
+    // the integrals stored as I[(i, a), (j, b)], a in A, b in B. The exchange integral (ib|ja) = (ja|ib) is then
+    // the element [(j, a), (i, b)] of the same block.
     //
-    // gamma3 holds active occupied and active virtual indices only. The other index of each contraction runs over
-    // its whole space: all occupied for W_I_ij and half_W_I_ai, all virtuals for W_I_ab and the (159) term. The
-    // frozen rows of W_I_ij and W_I_ab are what give the frozen-core and frozen-virtual densities (176, 179).
-    // The outputs are full-sized, with the blocks gamma3 cannot reach left at zero.
+    // The same amplitudes rebuild gamma3 by virtual blocks: gamma3_A[Q, i, a], a in A, is final after the B loop.
+    // It feeds the one term that sums over the virtual index of gamma3 and needs B_vv,
+    //     half_L_ai[c, k] = 2 sum_Qb B[Q, c, b] gamma3[Q, k, b],   c any virtual, b in A, a partial sum,
+    // so only the rows (Q|b c), b in A, of B_vv are formed, one block at a time.
 
     // Sizing
     int nfocc = Cfocc_->colspi()[0];
@@ -1930,55 +2008,140 @@ void RDFMP2::form_lagrangian_cuest(const double* B_oo, const double* B_ov, const
     int nfvir = Cfvir_->colspi()[0];
     int nocc = nfocc + naocc;
     int nvir = navir + nfvir;
+    int nao = basisset_->nbf();
     size_t naux = ribasis_->nbf();
+    // BENCH > 0 synchronizes the device around the nested timers (off by default: it serializes the stream)
+    bool bench = options_.get_int("BENCH") > 0;
 
-    for (size_t A = 0; A < naux; A++) {
-        const double* B_oo_A = B_oo + A * nocc * nocc;
-        const double* B_ov_A = B_ov + A * nocc * nvir;
-        const double* B_vv_A = B_vv + A * nvir * nvir;
-        const double* gamma3_A = gamma3 + A * naocc * navir;
+    const double* eps_aocc = d_eps + nfocc;
+    const double* eps_avir = d_eps + nocc;
+    const double* C_vir = d_C + (size_t)nocc * nao;
 
-        // eq. (181)
-        // W_I_ij[p, k] += -2 sum_a B[A, p, a] gamma3[A, k, a], p occupied, k and a active
-        C_DGEMM_CUBLAS(cublas_handle, false, true, nocc, naocc, navir,
-            -2.0, B_ov_A, 0, nvir, gamma3_A, 0, navir, 1.0, W_I_ij + nfocc, nocc);
-        // eq. (159)
-        // half_L_ai[c, k] += 2 sum_b B[A, c, b] gamma3[A, k, b], c any virtual, k and b active
-        C_DGEMM_CUBLAS(cublas_handle, false, true, nvir, naocc, navir,
-            2.0, B_vv_A, 0, nvir, gamma3_A, 0, navir, 1.0, half_L_ai_NS + nfocc, nocc);
-        // eq. (183)
-        // half_W_I_ai[a, i] += -2 sum_k gamma3[A, k, a] B[A, k, i], i occupied, k and a active
-        C_DGEMM_CUBLAS(cublas_handle, true, false, navir, nocc, naocc,
-            -2.0, gamma3_A, 0, navir, B_oo_A, nfocc * nocc, nocc, 1.0, half_W_I_ai, nocc);
-        // eq. (182)
-        // W_I_ab[c, b] += -2 sum_i B[A, i, c] gamma3[A, i, b], c any virtual, i and b active
-        C_DGEMM_CUBLAS(cublas_handle, true, false, nvir, navir, naocc,
-            -2.0, B_ov_A, nfocc * nvir, nvir, gamma3_A, 0, navir, 1.0, W_I_ab, nvir);
+    // Two B blocks and gamma3_A of naux * (naocc max_a), the B_vv rows of naux * max_a * nvir, two amplitude blocks
+    // of (naocc max_a)^2, and the transform's workspace for the B_vv rows of max_a virtuals
+    int max_a = device_block_size(navir, 2.0 * naocc * naocc, (3.0 * naocc + nvir) * naux, "P_ij", [&](int w) {
+        return ri_ints.query_3c_ints({(uint64_t)w}, {(uint64_t)nvir});
+    });
+    std::vector<int> a_starts = block_starts(navir, max_a);
+    size_t nVi = (size_t)max_a * naocc;
+
+    double* Bia = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &Bia, sizeof(double) * naux * nVi));
+    double* Bjb = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &Bjb, sizeof(double) * naux * nVi));
+    double* gamma3 = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &gamma3, sizeof(double) * naux * nVi));
+    double* B_vv = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &B_vv, sizeof(double) * naux * max_a * nvir));
+    double* I = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &I, sizeof(double) * nVi * nVi));
+    double* T = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &T, sizeof(double) * nVi * nVi));
+
+    for (size_t block_a = 0; block_a + 1 < a_starts.size(); block_a++) {
+        int astart = a_starts[block_a];
+        int na = a_starts[block_a + 1] - astart;
+
+        // Bia[A, i, a] = B[A, nfocc + i, astart + a], active occupieds only
+        gather_block(naux, nocc, nvir, nfocc, naocc, astart, na, B_ov, Bia);
+        // gamma3[A, i, a] for a in this block, packed as [naux, naocc, na]
+        CHECK_CUDA(cudaMemset(gamma3, 0, sizeof(double) * naux * naocc * na));
+
+        for (size_t block_b = 0; block_b + 1 < a_starts.size(); block_b++) {
+            int bstart = a_starts[block_b];
+            int nb = a_starts[block_b + 1] - bstart;
+
+            const double* Bjb_block = Bia;
+            if (block_a != block_b) {
+                gather_block(naux, nocc, nvir, nfocc, naocc, bstart, nb, B_ov, Bjb);
+                Bjb_block = Bjb;
+            }
+
+            // eq. (144)
+            // I[(i, a), (j, b)] = (i a | j b) = sum_A B[A, i, a] B[A, j, b]
+            C_DGEMM_CUBLAS(cublas_handle, true, false, naocc * na, naocc * nb, naux,
+                1.0, Bia, 0, naocc * na, Bjb_block, 0, naocc * nb, 0.0, I, naocc * nb);
+
+            // eq. (144)
+            // I becomes t and T = 2t - t'; the energy was already taken in form_Pab_cuest
+            block_amplitudes(naocc, na, naocc, nb, true, eps_aocc, eps_avir + astart, eps_aocc, eps_avir + bstart,
+                             I, T, nullptr, nullptr, stream_handle);
+            const double* t = I;
+
+            // eq. (171)
+            // gamma3[A, i, a] += sum_jb B[A, j, b] T[(i, a), (j, b)], the same T as in form_Pab_cuest
+            C_DGEMM_CUBLAS(cublas_handle, false, true, naux, naocc * na, naocc * nb,
+                1.0, Bjb_block, 0, naocc * nb, T, 0, naocc * nb, 1.0, gamma3, naocc * na);
+
+            // eq. (177)
+            // P_jk -= sum_aib t[(j, a), (i, b)] T[(k, a), (i, b)], symmetrized later. Rows (j, a) for fixed j are
+            // contiguous, so t reads as a [naocc, na * naocc * nb] matrix. Summed over all block pairs this is
+            // sum_iab t_ji^ab T_ki^ab = sum_iab t_ij^ab T_ik^ab, since t_ij^ab = t_ji^ba and T_ij^ab = T_ji^ba.
+            C_DGEMM_CUBLAS(cublas_handle, false, true, naocc, naocc, na * naocc * nb,
+                -1.0, t, 0, na * naocc * nb, T, 0, na * naocc * nb, 1.0, P_ij, naocc);
+        }
+
+        // gamma3 is final for a in this block
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
+        timer_on("DFMP2 cuEST Lagrangian");
+
+        // B_vv[Q, b, c] = (Q|b c), b in this block, c any virtual
+        timer_on("DFMP2 cuEST B_vv Ints");
+        ri_ints.compute_3c_ints({(uint64_t)na}, {(uint64_t)nvir}, C_vir + (size_t)astart * nao, C_vir, B_vv);
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
+        timer_off("DFMP2 cuEST B_vv Ints");
+
+        timer_on("DFMP2 cuEST L 159");
+
+        for (size_t A = 0; A < naux; A++) {
+            const double* B_vv_A = B_vv + A * na * nvir;
+            const double* gamma3_A = gamma3 + A * naocc * na;
+
+            // eq. (159)
+            // half_L_ai[c, k] += 2 sum_b B[A, b, c] gamma3[A, k, b], c any virtual, k active, b in this block
+            C_DGEMM_CUBLAS(cublas_handle, true, true, nvir, naocc, na,
+                2.0, B_vv_A, 0, nvir, gamma3_A, 0, na, 1.0, half_L_ai_NS + nfocc, nocc);
+        }
+        if (bench) CHECK_CUDA(cudaDeviceSynchronize());
+        timer_off("DFMP2 cuEST L 159");
+        timer_off("DFMP2 cuEST Lagrangian");
     }
 
-    // eq. (159)
-    C_DAXPY_CUBLAS(cublas_handle, nvir * nocc, 1.0, half_W_I_ai, 1, half_L_ai_NS, 1);
+    CHECK_CUDA(cudaFree(Bia));
+    CHECK_CUDA(cudaFree(Bjb));
+    CHECK_CUDA(cudaFree(gamma3));
+    CHECK_CUDA(cudaFree(B_vv));
+    CHECK_CUDA(cudaFree(I));
+    CHECK_CUDA(cudaFree(T));
 }
-void RDFMP2::form_veff_cuest(cuESTMOInts& jk_ints, const double* P_ao, double* veff) {
+void RDFMP2::form_veff_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* P_mo,
+                             double* veff) {
+    // As in RDFMP2::form_Z, the symmetric density is factored by Matrix::partial_square_root in the MO basis,
+    //     P = sum_k lambda_k v_k v_k^T,   |lambda_k| >= DFMP2_P2_TOLERANCE,
+    // and back-transformed, u_k = C^T v_k. psi4 hands the positive and negative parts to JK as two symmetric
+    // densities and subtracts; the nonsymmetric exchange build takes the signed sum in one call, with
+    // left rows lambda_k u_k and right rows u_k, so that left^T right = C^T P C.
+    int nmo = Cfocc_->colspi()[0] + Caocc_->colspi()[0] + Cavir_->colspi()[0] + Cfvir_->colspi()[0];
     int nao = basisset_->nbf();
+    double tolerance = options_.get_double("DFMP2_P2_TOLERANCE");
 
-    double* P_sym = allocate_device((size_t)nao * nao);
-    symmetrize(nao, 0.5, P_ao, P_sym);
+    double* P_sym = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &P_sym, sizeof(double) * (size_t)nmo * nmo));
+    symmetrize(nmo, 0.5, P_mo, P_sym);
 
-    jk_ints.compute_J(P_sym, veff);
-
-    // The exchange build wants P = L^T R. Diagonalizing P_sym = V diag(lambda) V^T gives L = diag(lambda) V^T, R = V^T.
-    double* evals = allocate_device(nao);
+    double* evals = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &evals, sizeof(double) * nmo));
     int* info = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &info, sizeof(int)));
 
     int lwork = 0;
-    if (cusolverDnDsyevd_bufferSize(cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, nao, P_sym,
-                                    nao, evals, &lwork) != CUSOLVER_STATUS_SUCCESS) {
+    if (cusolverDnDsyevd_bufferSize(cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, nmo, P_sym,
+                                    nmo, evals, &lwork) != CUSOLVER_STATUS_SUCCESS) {
         throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd_bufferSize failed.");
     }
-    double* work = allocate_device(lwork);
-    if (cusolverDnDsyevd(cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, nao, P_sym, nao, evals,
+    double* work = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &work, sizeof(double) * lwork));
+    if (cusolverDnDsyevd(cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, nmo, P_sym, nmo, evals,
                          work, lwork, info) != CUSOLVER_STATUS_SUCCESS) {
         throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd failed.");
     }
@@ -1988,36 +2151,79 @@ void RDFMP2::form_veff_cuest(cuESTMOInts& jk_ints, const double* P_ao, double* v
         throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd did not converge.");
     }
 
-    // cuSOLVER leaves the eigenvectors as the columns of a column-major matrix, which read row-major is V^T
-    double* right = P_sym;
-    double* left = allocate_device((size_t)nao * nao);
-    CHECK_CUDA(cudaMemcpy(left, right, sizeof(double) * nao * nao, cudaMemcpyDeviceToDevice));
-    scale_rows(nao, nao, evals, left, stream_handle);
+    CHECK_CUDA(cudaFree(info));
+    CHECK_CUDA(cudaFree(work));
 
-    double* K = allocate_device((size_t)nao * nao);
-    jk_ints.compute_K_nonsymmetric(nao, left, right, K);
+    // The eigenvalues come back in ascending order, so the discarded ones (|lambda| < tolerance) are one contiguous
+    // run [lo, hi), and the kept ones are [0, lo) (negative) and [hi, nmo).
+    std::vector<double> evals_h(nmo);
+    CHECK_CUDA(cudaMemcpy(evals_h.data(), evals, sizeof(double) * nmo, cudaMemcpyDeviceToHost));
+    int lo = 0;
+    while (lo < nmo && evals_h[lo] < 0.0 && std::fabs(evals_h[lo]) >= tolerance) lo++;
+    int hi = lo;
+    while (hi < nmo && std::fabs(evals_h[hi]) < tolerance) hi++;
+    int nkeep = lo + (nmo - hi);
 
-    C_DAXPY_CUBLAS(cublas_handle, nao * nao, -0.5, K, 1, veff, 1);
+    if (nkeep == 0) {
+        CHECK_CUDA(cudaMemset(veff, 0, sizeof(double) * (size_t)nao * nao));
+        CHECK_CUDA(cudaFree(P_sym));
+        CHECK_CUDA(cudaFree(evals));
+        return;
+    }
+
+    // cuSOLVER leaves the eigenvectors as the columns of a column-major matrix, which read row-major is V^T,
+    // so row k of P_sym is v_k. right = [V^T rows kept] C, the back-transformed vectors u_k.
+    double* right = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &right, sizeof(double) * (size_t)nkeep * nao));
+    double* lambda = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &lambda, sizeof(double) * nkeep));
+    if (lo > 0) {
+        C_DGEMM_CUBLAS(cublas_handle, false, false, lo, nao, nmo, 1.0, P_sym, 0, nmo, d_C, 0, nao, 0.0, right, nao);
+        CHECK_CUDA(cudaMemcpy(lambda, evals, sizeof(double) * lo, cudaMemcpyDeviceToDevice));
+    }
+    if (hi < nmo) {
+        C_DGEMM_CUBLAS(cublas_handle, false, false, nmo - hi, nao, nmo,
+            1.0, P_sym, hi * nmo, nmo, d_C, 0, nao, 0.0, right + (size_t)lo * nao, nao);
+        CHECK_CUDA(cudaMemcpy(lambda + lo, evals + hi, sizeof(double) * (nmo - hi), cudaMemcpyDeviceToDevice));
+    }
 
     CHECK_CUDA(cudaFree(P_sym));
     CHECK_CUDA(cudaFree(evals));
-    CHECK_CUDA(cudaFree(info));
-    CHECK_CUDA(cudaFree(work));
+
+    double* left = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &left, sizeof(double) * (size_t)nkeep * nao));
+    CHECK_CUDA(cudaMemcpy(left, right, sizeof(double) * (size_t)nkeep * nao, cudaMemcpyDeviceToDevice));
+    scale_rows(nkeep, nao, lambda, left, stream_handle);
+
+    // J is built from the factored density as well, D = left^T right
+    double* D = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &D, sizeof(double) * (size_t)nao * nao));
+    C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nkeep, 1.0, left, 0, nao, right, 0, nao, 0.0, D, nao);
+    jk_ints->compute_J(D, veff);
+
+    double* K = D;
+    jk_ints->compute_K_nonsymmetric(nkeep, left, right, K);
+    C_DAXPY_CUBLAS(cublas_handle, nao * nao, -0.5, K, 1, veff, 1);
+
+    CHECK_CUDA(cudaFree(right));
+    CHECK_CUDA(cudaFree(lambda));
     CHECK_CUDA(cudaFree(left));
-    CHECK_CUDA(cudaFree(K));
+    CHECK_CUDA(cudaFree(D));
 }
-void RDFMP2::form_fock_response_cuest(cuESTMOInts& jk_ints, const double* d_C, const double* P_ao, double* out) {
-    // This coupling appears both in the z-vector right-hand side and in every application of the orbital
-    // Hessian, differing only in the density it is formed from.
+void RDFMP2::form_fock_response_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* P_mo,
+                                      double* out) {
+    // The z-vector right-hand side: the coupling of the unrelaxed density into the occupied-virtual block
     int nocc = Cfocc_->colspi()[0] + Caocc_->colspi()[0];
     int nvir = Cavir_->colspi()[0] + Cfvir_->colspi()[0];
     int nao = basisset_->nbf();
 
-    double* v = allocate_device((size_t)nao * nao);
-    double* scratch = allocate_device((size_t)nvir * nao);
+    double* v = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &v, sizeof(double) * (size_t)nao * nao));
+    double* scratch = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &scratch, sizeof(double) * (size_t)nvir * nao));
 
     // eq. (158)
-    form_veff_cuest(jk_ints, P_ao, v);
+    form_veff_cuest(jk_ints, d_C, P_mo, v);
     C_DGEMM_CUBLAS(cublas_handle, false, false, nvir, nao, nao,
         1.0, d_C, nocc * nao, nao, v, 0, nao, 0.0, scratch, nao);
     C_DGEMM_CUBLAS(cublas_handle, false, true, nvir, nocc, nao,
@@ -2026,11 +2232,14 @@ void RDFMP2::form_fock_response_cuest(cuESTMOInts& jk_ints, const double* d_C, c
     CHECK_CUDA(cudaFree(v));
     CHECK_CUDA(cudaFree(scratch));
 }
-void RDFMP2::solve_z_vector_cuest(cuESTMOInts& jk_ints, const double* d_C, const double* d_eps,
+void RDFMP2::solve_z_vector_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* d_eps,
                                   const double* minus_L_ai, double* P_ai) {
-    // The orbital Hessian is applied as
-    //     (A P)_ai = (eps_a - eps_i) P_ai + [C_vir (4J - K - K^T) C_occ^T]_ai
-    // and every vector, including the CG bookkeeping, stays on the device.
+    // The orbital Hessian is applied as in CPHFRHamiltonian::product (the CG solver behind RDFMP2::form_Z):
+    //     (A x)_ai = (eps_a - eps_i) x_ai + [C_vir (4 J(D) - K(D) - K(D)^T) C_occ^T]_ai,   D = C_vir^T x C_occ
+    // D is never diagonalized. It goes to the exchange build already factored, D = left^T right with
+    // left = x^T C_vir and right = C_occ, both nocc rows. K + K^T comes out the same whichever index convention the
+    // nonsymmetric build uses. J depends only on the symmetric part of D, which is what it is given. Every vector,
+    // including the CG bookkeeping, stays on the device.
     int nocc = Cfocc_->colspi()[0] + Caocc_->colspi()[0];
     int nvir = Cavir_->colspi()[0] + Cfvir_->colspi()[0];
     int nao = basisset_->nbf();
@@ -2041,19 +2250,40 @@ void RDFMP2::solve_z_vector_cuest(cuESTMOInts& jk_ints, const double* d_C, const
 
     const double* eps_occ = d_eps;
     const double* eps_vir = d_eps + nocc;
+    const double* d_Cocc = d_C;
+    const double* d_Cvir = d_C + (size_t)nocc * nao;
 
-    double* P_ao = allocate_device((size_t)nao * nao);
-    double* scratch = allocate_device((size_t)nao * nocc);
+    double* left = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &left, sizeof(double) * (size_t)nocc * nao));
+    double* D = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &D, sizeof(double) * (size_t)nao * nao));
+    double* D_sym = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &D_sym, sizeof(double) * (size_t)nao * nao));
+    double* J = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &J, sizeof(double) * (size_t)nao * nao));
+    double* K = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &K, sizeof(double) * (size_t)nao * nao));
+    double* scratch = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &scratch, sizeof(double) * (size_t)nvir * nao));
 
     // eq. (163)
     auto hessian_vector = [&](const double* x, double* out) {
-        // The response is wanted at the density P + P^T with P = C_vir^T x C_occ; veff averages its argument
-        // with its own transpose, so 2P is what gets passed into the Fock response.
-        C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nocc, nvir,
-            1.0, d_C, nocc * nao, nao, x, 0, nocc, 0.0, scratch, nocc);
-        C_DGEMM_CUBLAS(cublas_handle, false, false, nao, nao, nocc,
-            2.0, scratch, 0, nocc, d_C, 0, nao, 0.0, P_ao, nao);
-        form_fock_response_cuest(jk_ints, d_C, P_ao, out);
+        // left[i, m] = sum_a x[a, i] C_vir[a, m]
+        C_DGEMM_CUBLAS(cublas_handle, true, false, nocc, nao, nvir, 1.0, x, 0, nocc, d_Cvir, 0, nao, 0.0, left, nao);
+        // D = left^T C_occ = C_vir^T x C_occ
+        C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, 1.0, left, 0, nao, d_Cocc, 0, nao, 0.0, D, nao);
+        symmetrize(nao, 0.5, D, D_sym);
+        jk_ints->compute_J(D_sym, J);
+        jk_ints->compute_K_nonsymmetric(nocc, left, d_Cocc, K);
+
+        // J <- 4 J - (K + K^T); D is free again and holds K + K^T
+        symmetrize(nao, 1.0, K, D);
+        C_DSCAL_CUBLAS(cublas_handle, nao * nao, 4.0, J, 1);
+        C_DAXPY_CUBLAS(cublas_handle, nao * nao, -1.0, D, 1, J, 1);
+
+        // out = C_vir J C_occ^T + (eps_a - eps_i) x
+        C_DGEMM_CUBLAS(cublas_handle, false, false, nvir, nao, nao, 1.0, d_Cvir, 0, nao, J, 0, nao, 0.0, scratch, nao);
+        C_DGEMM_CUBLAS(cublas_handle, false, true, nvir, nocc, nao, 1.0, scratch, 0, nao, d_Cocc, 0, nao, 0.0, out, nocc);
         apply_denominator(nvir, nocc, false, 1.0, 1.0, eps_occ, eps_vir, x, out, stream_handle);
     };
 
@@ -2061,10 +2291,14 @@ void RDFMP2::solve_z_vector_cuest(cuESTMOInts& jk_ints, const double* d_C, const
         apply_denominator(nvir, nocc, true, 1.0, 0.0, eps_occ, eps_vir, x, y, stream_handle);
     };
 
-    double* r = allocate_device(nvo);
-    double* p = allocate_device(nvo);
-    double* zr = allocate_device(nvo);
-    double* Ap = allocate_device(nvo);
+    double* r = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &r, sizeof(double) * nvo));
+    double* p = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &p, sizeof(double) * nvo));
+    double* zr = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &zr, sizeof(double) * nvo));
+    double* Ap = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &Ap, sizeof(double) * nvo));
 
     precondition(minus_L_ai, P_ai);
     hessian_vector(P_ai, r);
@@ -2075,16 +2309,23 @@ void RDFMP2::solve_z_vector_cuest(cuESTMOInts& jk_ints, const double* d_C, const
     double rz_old = 0.0;
     C_DDOT_CUBLAS(cublas_handle, nvo, r, 0, 1, p, 0, 1, &rz_old);
 
+    // As in CGRSolver::check_convergence, the residual is measured relative to the right-hand side
+    double b_norm = 0.0;
+    C_DDOT_CUBLAS(cublas_handle, nvo, minus_L_ai, 0, 1, minus_L_ai, 0, 1, &b_norm);
+    b_norm = std::sqrt(b_norm);
+
     outfile->Printf("  ==> Z-Vector Iterations (cuEST) <==\n\n");
-    outfile->Printf("    %-4s %12s\n", "Iter", "Residual");
+    outfile->Printf("    %-4s %12s\n", "Iter", "|r| / |b|");
 
     bool converged = false;
     for (int iteration = 1; iteration <= maxiter; iteration++) {
         double r_norm = 0.0;
         C_DDOT_CUBLAS(cublas_handle, nvo, r, 0, 1, r, 0, 1, &r_norm);
         r_norm = std::sqrt(r_norm);
-        outfile->Printf("    %-4d %12.4e\n", iteration - 1, r_norm);
-        if (r_norm <= tolerance) {
+        // b = 0 has the solution 0, which the Jacobi guess already is
+        double relative = b_norm > 0.0 ? r_norm / b_norm : 0.0;
+        outfile->Printf("    %-4d %12.4e\n", iteration - 1, relative);
+        if (relative < tolerance) {
             converged = true;
             break;
         }
@@ -2108,7 +2349,11 @@ void RDFMP2::solve_z_vector_cuest(cuESTMOInts& jk_ints, const double* d_C, const
     }
     outfile->Printf("\n");
 
-    CHECK_CUDA(cudaFree(P_ao));
+    CHECK_CUDA(cudaFree(left));
+    CHECK_CUDA(cudaFree(D));
+    CHECK_CUDA(cudaFree(D_sym));
+    CHECK_CUDA(cudaFree(J));
+    CHECK_CUDA(cudaFree(K));
     CHECK_CUDA(cudaFree(scratch));
     CHECK_CUDA(cudaFree(r));
     CHECK_CUDA(cudaFree(p));
@@ -2119,50 +2364,256 @@ void RDFMP2::solve_z_vector_cuest(cuESTMOInts& jk_ints, const double* d_C, const
         throw PSIEXCEPTION("DFMP2: cuEST z-vector iterations did not converge.");
     }
 }
-void RDFMP2::form_gamma3_separable_cuest(double* B, const double* P1, const double* P2, size_t naux) {
-    // gamma3 = 1/2 dE/dB for the bilinear two-electron energy of densities P1 and P2,
-    //     E(P1,P2) = sum_A [ g1[A] g2[A] - 1/2 tr(P1 B[A] P2 B[A]) ],   g[A] = sum_pq P_pq B[A,pq]
-    //
-    // Written in place: B and gamma3 are the two largest tensors in the JK-fit basis and holding both would nearly
-    // double the memory requirements. The fitting charges read all of B, so they are formed first; after that block
-    // A depends only on B[A], so each block is assembled in a scratch buffer and written back once B[A] is spent.
-    int nmo = Cfocc_->colspi()[0] + Caocc_->colspi()[0] + Cavir_->colspi()[0] + Cfvir_->colspi()[0];
-    int nmo2 = nmo * nmo;
+void RDFMP2::form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C,
+                                           const double* P_mo, double* G) {
+    // The separable and reference TPDMs (Aikens 190, 204) combine to
+    //     Gamma = P1_mn P2_ls - 1/2 P1_ml P2_ns,   P1 = P + 1/2 P_SCF,   P2 = P_SCF,
+    // so their gradient is T = J^x[P1, P2] - 1/2 K^x[P1, P2], with
+    //     J^x[X, Y] = sum X_mn (mn|ls)^x Y_ls,   K^x[X, Y] = sum X_mn (ml|ns)^x Y_ls.
+    // cuestDFSymmetricDerivativeCompute only takes a density with itself, J^x[D, D] and K^x[D(n), D(n)] for
+    // D(n) = L(n)^T L(n), so the cross terms are rewritten with
+    //     J^x[X, Y] = 1/4 (J^x[X + Y] - J^x[X - Y]),   K^x[X, Y] = 1/2 (K^x[X + Y] - K^x[X] - K^x[Y]).
+    // P2 = L_occ^T L_occ with L_occ = sqrt(2) C_occ. P1 is indefinite, so it is split by the sign of its eigenvalues,
+    // P1 = L_pos^T L_pos - L_neg^T L_neg, and the K^x[P2] terms cancel between the two halves:
+    //     T = 1/4 J^x[P1 + P2] - 1/4 (K^x[P1_pos + P2] + K^x[P1_neg])
+    //       - 1/4 J^x[P1 - P2] + 1/4 (K^x[P1_pos] + K^x[P1_neg + P2]),
+    // where stacking the rows of two factors, [L_X; L_Y], factors X + Y. One call takes one exchange scale for all of
+    // its blocks, so the exchange terms are grouped by sign into two calls.
+    // Nothing of size naux * nmo^2 is formed: the two calls work from the DF plan's cached integrals.
+    int nocc = Cfocc_->colspi()[0] + Caocc_->colspi()[0];
+    int nmo = nocc + Cavir_->colspi()[0] + Cfvir_->colspi()[0];
+    int nao = basisset_->nbf();
+    int natom = molecule_->natom();
+    double tolerance = options_.get_double("DFMP2_P_TOLERANCE");
 
-    double* g1 = allocate_device(naux);
-    double* g2 = allocate_device(naux);
-    double* scratch = allocate_device(nmo2);
-    double* block = allocate_device(nmo2);
+    // P1 = sym(P) + 1/2 P_SCF in the MO basis, and 1/2 P_SCF is 1 on the occupied diagonal
+    double* P1 = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &P1, sizeof(double) * (size_t)nmo * nmo));
+    symmetrize(nmo, 0.5, P_mo, P1);
+    double* half_P_hf = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &half_P_hf, sizeof(double) * (size_t)nmo * nmo));
+    CHECK_CUDA(cudaMemset(half_P_hf, 0, sizeof(double) * (size_t)nmo * nmo));
+    set_diagonal(nocc, nmo, 1.0, half_P_hf, stream_handle);
+    C_DAXPY_CUBLAS(cublas_handle, nmo * nmo, 1.0, half_P_hf, 1, P1, 1);
+    CHECK_CUDA(cudaFree(half_P_hf));
 
-    // eq. (174)
-    C_DGEMM_CUBLAS(cublas_handle, false, true, 1, naux, nmo2, 1.0, P1, 0, nmo2, B, 0, nmo2, 0.0, g1, naux);
-    // eq. (174)
-    C_DGEMM_CUBLAS(cublas_handle, false, true, 1, naux, nmo2, 1.0, P2, 0, nmo2, B, 0, nmo2, 0.0, g2, naux);
+    // D_plus / D_minus = C^T P1 C +/- P_SCF, with P_SCF = 2 C_occ^T C_occ
+    double* D_plus = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &D_plus, sizeof(double) * (size_t)nao * nao));
+    double* D_minus = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &D_minus, sizeof(double) * (size_t)nao * nao));
+    mo_to_ao(nmo, nao, d_C, P1, D_plus);
+    CHECK_CUDA(cudaMemcpy(D_minus, D_plus, sizeof(double) * (size_t)nao * nao, cudaMemcpyDeviceToDevice));
+    C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, 2.0, d_C, 0, nao, d_C, 0, nao, 1.0, D_plus, nao);
+    C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, -2.0, d_C, 0, nao, d_C, 0, nao, 1.0, D_minus, nao);
 
-    for (size_t A = 0; A < naux; A++) {
-        double* B_A = B + A * nmo2;
+    // P1 = V diag(lambda) V^T, overwriting P1 with the eigenvectors (as in form_veff_cuest)
+    double* evals = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &evals, sizeof(double) * nmo));
+    int* info = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &info, sizeof(int)));
+    int lwork = 0;
+    if (cusolverDnDsyevd_bufferSize(cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, nmo, P1, nmo,
+                                    evals, &lwork) != CUSOLVER_STATUS_SUCCESS) {
+        throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd_bufferSize failed.");
+    }
+    double* work = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &work, sizeof(double) * lwork));
+    if (cusolverDnDsyevd(cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, nmo, P1, nmo, evals, work,
+                         lwork, info) != CUSOLVER_STATUS_SUCCESS) {
+        throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd failed.");
+    }
+    int info_h = 0;
+    CHECK_CUDA(cudaMemcpy(&info_h, info, sizeof(int), cudaMemcpyDeviceToHost));
+    if (info_h != 0) {
+        throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd did not converge.");
+    }
+    CHECK_CUDA(cudaFree(info));
+    CHECK_CUDA(cudaFree(work));
 
-        // eq. (174)
-        // exchange halves: block = -1/4 (P1 B[A] P2 + P2 B[A] P1)
-        C_DGEMM_CUBLAS(cublas_handle, false, false, nmo, nmo, nmo, 1.0, P1, 0, nmo, B_A, 0, nmo, 0.0, scratch, nmo);
-        C_DGEMM_CUBLAS(cublas_handle, false, false, nmo, nmo, nmo, -0.25, scratch, 0, nmo, P2, 0, nmo, 0.0, block, nmo);
-        C_DGEMM_CUBLAS(cublas_handle, false, false, nmo, nmo, nmo, 1.0, P2, 0, nmo, B_A, 0, nmo, 0.0, scratch, nmo);
-        C_DGEMM_CUBLAS(cublas_handle, false, false, nmo, nmo, nmo, -0.25, scratch, 0, nmo, P1, 0, nmo, 1.0, block, nmo);
+    // Ascending eigenvalues: kept negatives are [0, lo), discarded (|lambda| < tolerance) [lo, hi), kept positives
+    // [hi, nmo). Row k of P1 is v_k (see form_veff_cuest), so the factor rows are sqrt|lambda_k| v_k^T C.
+    std::vector<double> evals_h(nmo);
+    CHECK_CUDA(cudaMemcpy(evals_h.data(), evals, sizeof(double) * nmo, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaFree(evals));
+    int lo = 0;
+    while (lo < nmo && evals_h[lo] < 0.0 && std::fabs(evals_h[lo]) >= tolerance) lo++;
+    int hi = lo;
+    while (hi < nmo && std::fabs(evals_h[hi]) < tolerance) hi++;
+    int nneg = lo;
+    int npos = nmo - hi;
 
-        // eq. (174)
-        // Coulomb halves: block += 1/2 (g2[A] P1 + g1[A] P2). These are rank one in the fitting index, so each is a
-        // single charge times a density; taking them as (m = k = 1) products keeps g1 and g2 on the device.
-        C_DGEMM_CUBLAS(cublas_handle, false, false, 1, nmo2, 1, 0.5, g2, A, 1, P1, 0, nmo2, 1.0, block, nmo2);
-        C_DGEMM_CUBLAS(cublas_handle, false, false, 1, nmo2, 1, 0.5, g1, A, 1, P2, 0, nmo2, 1.0, block, nmo2);
+    std::vector<double> sqrt_abs(nmo);
+    for (int k = 0; k < nmo; k++) sqrt_abs[k] = std::sqrt(std::fabs(evals_h[k]));
+    double* d_sqrt_abs = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &d_sqrt_abs, sizeof(double) * nmo));
+    CHECK_CUDA(cudaMemcpy(d_sqrt_abs, sqrt_abs.data(), sizeof(double) * nmo, cudaMemcpyHostToDevice));
 
-        // B[A] has now been read for the last time
-        C_DCOPY_CUBLAS(cublas_handle, nmo2, block, 1, B_A, 1);
+    // L_pos, L_neg, L_occ as rows [n, nao]
+    size_t nfac = (size_t)npos + nneg + nocc;
+    double* L = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &L, sizeof(double) * nfac * nao));
+    double* L_pos = L;
+    double* L_neg = L_pos + (size_t)npos * nao;
+    double* L_occ = L_neg + (size_t)nneg * nao;
+    if (npos > 0) {
+        C_DGEMM_CUBLAS(cublas_handle, false, false, npos, nao, nmo, 1.0, P1, hi * nmo, nmo, d_C, 0, nao, 0.0,
+                       L_pos, nao);
+        scale_rows(npos, nao, d_sqrt_abs + hi, L_pos, stream_handle);
+    }
+    if (nneg > 0) {
+        C_DGEMM_CUBLAS(cublas_handle, false, false, nneg, nao, nmo, 1.0, P1, 0, nmo, d_C, 0, nao, 0.0, L_neg, nao);
+        scale_rows(nneg, nao, d_sqrt_abs, L_neg, stream_handle);
+    }
+    CHECK_CUDA(cudaMemcpy(L_occ, d_C, sizeof(double) * (size_t)nocc * nao, cudaMemcpyDeviceToDevice));
+    C_DSCAL_CUBLAS(cublas_handle, nocc * nao, std::sqrt(2.0), L_occ, 1);
+
+    CHECK_CUDA(cudaFree(P1));
+    CHECK_CUDA(cudaFree(d_sqrt_abs));
+
+    // Call 1 blocks [L_pos; L_occ], [L_neg]. Call 2 blocks [L_pos], [L_neg; L_occ], which is L as stored.
+    double* L1 = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &L1, sizeof(double) * nfac * nao));
+    CHECK_CUDA(cudaMemcpy(L1, L_pos, sizeof(double) * (size_t)npos * nao, cudaMemcpyDeviceToDevice));
+    CHECK_CUDA(cudaMemcpy(L1 + (size_t)npos * nao, L_occ, sizeof(double) * (size_t)nocc * nao,
+                          cudaMemcpyDeviceToDevice));
+    CHECK_CUDA(cudaMemcpy(L1 + (size_t)(npos + nocc) * nao, L_neg, sizeof(double) * (size_t)nneg * nao,
+                          cudaMemcpyDeviceToDevice));
+
+    // cuEST rejects empty blocks, and an empty factor contributes nothing
+    std::vector<uint64_t> blocks1 = {(uint64_t)(npos + nocc)};
+    if (nneg > 0) blocks1.push_back((uint64_t)nneg);
+    std::vector<uint64_t> blocks2;
+    if (npos > 0) blocks2.push_back((uint64_t)npos);
+    blocks2.push_back((uint64_t)(nneg + nocc));
+
+    double* G1 = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &G1, sizeof(double) * (size_t)natom * 3));
+
+    // RECOMPUTE avoids extra allocations and leaves the plan usable for the second call; OVERWRITE avoids them too but
+    // leaves the plan unusable, so it is only for the last use of the JK plan.
+    jk_ints->compute_jk_derivative(0.25, D_plus, -0.25, blocks1, L1,
+                                   CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_RECOMPUTE, G1);
+    jk_ints->compute_jk_derivative(-0.25, D_minus, 0.25, blocks2, L,
+                                   CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_OVERWRITE, G);
+    C_DAXPY_CUBLAS(cublas_handle, natom * 3, 1.0, G1, 1, G, 1);
+
+    CHECK_CUDA(cudaFree(G1));
+    CHECK_CUDA(cudaFree(L1));
+    CHECK_CUDA(cudaFree(L));
+    CHECK_CUDA(cudaFree(D_plus));
+    CHECK_CUDA(cudaFree(D_minus));
+}
+void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
+    // Each step's peak is the sum of the buffers live at its worst point, as allocated in form_gradient_cuest and
+    // the helpers it calls, plus cuEST's temporary workspace from its own workspace queries. Only buffers allocated
+    // after the plan count: everything allocated before it (the plan included) is already out of cudaMemGetInfo's
+    // free memory. Buffers freed during a step but allocated before the plan are counted as still held, which errs
+    // high by at most a few nmo^2.
+    size_t nfocc = Cfocc_->colspi()[0];
+    size_t naocc = Caocc_->colspi()[0];
+    size_t navir = Cavir_->colspi()[0];
+    size_t nfvir = Cfvir_->colspi()[0];
+    size_t nocc = nfocc + naocc;
+    size_t nvir = navir + nfvir;
+    size_t nmo = nocc + nvir;
+    size_t nao = basisset_->nbf();
+    size_t natom = molecule_->natom();
+    const size_t d = sizeof(double);
+
+    std::vector<std::pair<std::string, size_t>> steps;
+
+    if (!jk) {
+        size_t naux = ribasis_->nbf();
+        size_t B = naux * (nocc * nocc + nocc * nvir);
+        size_t P = naocc * naocc + navir * navir;
+        size_t W = nocc * nocc + nvir * nvir + 2 * nvir * nocc;
+        // form_Pab / form_Pij size their blocks to the free memory (device_block_size); a block of width 1 is the least
+        // they can run with. Occupied pass: Bia, Bjb, gamma3, I, T, G_block and the derivative's workspace. Virtual
+        // pass: Bia, Bjb, gamma3, B_vv rows, I, T and the B_vv transform's workspace.
+        size_t occ_block =
+            d * (3 * navir * naux + 2 * navir * navir + 3 * natom) + ints.query_3c_derivative({1}, {navir});
+        size_t vir_block = d * ((3 * naocc + nvir) * naux + 2 * naocc * naocc) + ints.query_3c_ints({1}, {nvir});
+
+        // B_ri, C_left
+        steps.push_back({"RI MO ints", d * (B + 2 * nocc * nao) + ints.query_3c_ints({nocc, nocc}, {nocc, nvir})});
+        // + P_ij, P_ab, W_I_ij, W_I_ab, half_L_ai_NS, half_W_I_ai, G_ri
+        size_t live = d * (B + P + W + 3 * natom);
+        steps.push_back({"Occupied pass (min)", live + occ_block});
+        steps.push_back({"Virtual pass (min)", live + vir_block});
+    } else {
+        // The exchange queries need the cached plan; an integral-direct one rejects them
+        size_t qJ = ints.query_J();
+        size_t qK_occ = ints.query_K_nonsymmetric(nocc);
+
+        // form_veff_cuest at full rank (nkeep = nmo): the eigensolve (P_sym, evals, cuSOLVER's work, bounded by
+        // LAPACK's dsyevd lwork 1 + 6n + 2n^2), then the factors (right, lambda, P_sym), then left, right, D and
+        // the J or K workspace
+        size_t lwork = 1 + 6 * nmo + 2 * nmo * nmo;
+        size_t veff =
+            std::max({d * (nmo * nmo + nmo + lwork), d * (nmo * nmo + nmo + nmo * nao + nmo),
+                      d * (2 * nmo * nao + nmo + nao * nao) + std::max(qJ, ints.query_K_nonsymmetric(nmo))});
+
+        // v, scratch, half_L_ai
+        steps.push_back({"Fock response", d * (nao * nao + nvir * nao + nvir * nocc) + veff});
+        // half_L_ai, half_P_ai; left, D, D_sym, J, K, scratch; r, p, zr, Ap
+        steps.push_back({"Z-vector",
+                         d * (2 * nvir * nocc + nocc * nao + 4 * nao * nao + nvir * nao + 4 * nvir * nocc) +
+                             std::max(qJ, qK_occ)});
+
+        if (!options_.get_bool("ONEPDM")) {
+            // W_I_ao, W_II_ao, P_ao, p1, W_hf, veff, scratch_ao, W_III_ao
+            steps.push_back({"W terms", d * 8 * nao * nao + veff});
+        }
+
+        if (!options_.get_bool("ONEPDM")) {
+            // form_separable_gradient_cuest. Live: the seven AO matrices left once veff is released, P_mo and
+            // scratch_mo, then D_plus, D_minus, the factors L and L1 (nfac rows each) and G1. The eigensolve before the
+            // calls needs less. With DFMP2_P_TOLERANCE = 0 (default) no eigenvalue is dropped, so
+            // nfac = npos + nneg + nocc = nmo + nocc; the split into npos / nneg is not known before the eigensolve,
+            // so the blocks are sized as if nneg = 0. Calls as in form_separable_gradient_cuest.
+            size_t nfac = nmo + nocc;
+            size_t live = d * (7 * nao * nao + 2 * nmo * nmo + 2 * nao * nao + 2 * nfac * nao + 3 * natom);
+            size_t call1 = ints.query_jk_derivative(0.25, -0.25, {nmo + nocc},
+                                                    CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_RECOMPUTE);
+            size_t call2 = ints.query_jk_derivative(-0.25, 0.25, {nmo, nocc},
+                                                    CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_OVERWRITE);
+            steps.push_back({"Separable gradient", live + std::max(call1, call2)});
+        }
     }
 
-    CHECK_CUDA(cudaFree(g1));
-    CHECK_CUDA(cudaFree(g2));
-    CHECK_CUDA(cudaFree(scratch));
-    CHECK_CUDA(cudaFree(block));
+    // Leave room for what the estimate does not see: cuBLAS / cuSOLVER workspaces, the one-electron plan, small
+    // per-call buffers, and allocator fragmentation
+    const double usable_fraction = 0.9;
+    const double gib = cuest_common::bytes_per_gib;
+    size_t free_bytes = 0, total_bytes = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
+    size_t usable = (size_t)(usable_fraction * free_bytes);
+
+    const char* fit = jk ? "JK" : "RI";
+    bool direct = ints.integral_direct();
+
+    outfile->Printf("\n  ==> cuEST %s Gradient Memory, %s [GiB] <==\n\n", fit, direct ? "integral-direct" : "cached");
+    outfile->Printf("    Usable: %.3f\n\n", usable / gib);
+    outfile->Printf("    %-20s %12s\n", "Step", "Peak");
+    outfile->Printf("    %-20s %12s\n", "--------------------", "----------");
+    const std::pair<std::string, size_t>* worst = nullptr;
+    for (const auto& step : steps) {
+        outfile->Printf("    %-20s %12.3f%s\n", step.first.c_str(), step.second / gib,
+                        step.second > usable ? "  *" : "");
+        if (!worst || step.second > worst->second) worst = &step;
+    }
+    outfile->Printf("\n");
+
+    if (worst && worst->second > usable) {
+        char msg[512];
+        snprintf(msg, sizeof(msg),
+                 "DFMP2: the cuEST gradient will not fit in device memory. The %s step \"%s\" needs %.3f GiB on top "
+                 "of the %s plan, and %.3f GiB is usable.%s",
+                 fit, worst->first.c_str(), worst->second / gib, direct ? "integral-direct" : "cached", usable / gib,
+                 (jk || options_.get_bool("CUEST_INTS_DIRECT")) ? "" : " Try integral-direct mode (set cuest_ints_direct true).");
+        throw PSIEXCEPTION(msg);
+    }
 }
 void RDFMP2::store_opdm_cuest(const double* d_P_mo, bool relaxed) {
     int nocc = Cfocc_->colspi()[0] + Caocc_->colspi()[0];
