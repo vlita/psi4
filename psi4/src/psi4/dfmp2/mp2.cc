@@ -2471,10 +2471,22 @@ void RDFMP2::form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints,
     double* G1 = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &G1, sizeof(double) * (size_t)natom * 3));
 
-    // RECOMPUTE avoids extra allocations and leaves the plan usable for the second call; OVERWRITE avoids them too but
-    // leaves the plan unusable, so it is only for the last use of the JK plan.
-    jk_ints->compute_jk_derivative(0.25, D_plus, -0.25, blocks1, L1,
-                                   CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_RECOMPUTE, G1);
+    // Call 1 must leave the plan usable for call 2. DEVICECACHE does so and is fast but caches intermediates on the
+    // GPU; RECOMPUTE avoids that allocation but restores the plan at significant cost. Use DEVICECACHE when its
+    // workspace fits in 90% of the free device memory (as in device_block_size), else RECOMPUTE.
+    // OVERWRITE avoids extra allocations but leaves the plan unusable, so it is only for call 2, the last use of the
+    // JK plan.
+    auto policy1 = CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_DEVICECACHE;
+    size_t ws_cache = jk_ints->query_jk_derivative(0.25, -0.25, blocks1, policy1);
+    size_t free_bytes = 0, total_bytes = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
+    size_t usable = (size_t)(0.9 * free_bytes);
+    if (ws_cache > usable) policy1 = CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_RECOMPUTE;
+    outfile->Printf("    Separable gradient, first call: %s (DEVICECACHE needs %.3f GiB, %.3f GiB usable)\n",
+                    policy1 == CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_DEVICECACHE ? "DEVICECACHE" : "RECOMPUTE",
+                    ws_cache / cuest_common::bytes_per_gib, usable / cuest_common::bytes_per_gib);
+
+    jk_ints->compute_jk_derivative(0.25, D_plus, -0.25, blocks1, L1, policy1, G1);
     jk_ints->compute_jk_derivative(-0.25, D_minus, 0.25, blocks2, L,
                                    CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_OVERWRITE, G);
     C_DAXPY_CUBLAS(cublas_handle, natom * 3, 1.0, G1, 1, G, 1);
@@ -2552,7 +2564,8 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
             // scratch_mo, then D_plus, D_minus, the factors L and L1 (nfac rows each) and G1. The eigensolve before the
             // calls needs less. With DFMP2_P_TOLERANCE = 0 (default) no eigenvalue is dropped, so
             // nfac = npos + nneg + nocc = nmo + nocc; the split into npos / nneg is not known before the eigensolve,
-            // so the blocks are sized as if nneg = 0. Calls as in form_separable_gradient_cuest.
+            // so the blocks are sized as if nneg = 0. Calls as in form_separable_gradient_cuest; call 1 is sized with
+            // RECOMPUTE, the least it can run with (it uses DEVICECACHE instead when that fits).
             size_t nfac = nmo + nocc;
             size_t live = d * (7 * nao * nao + 2 * nmo * nmo + 2 * nao * nao + 2 * nfac * nao + 3 * natom);
             size_t call1 = ints.query_jk_derivative(0.25, -0.25, {nmo + nocc},
