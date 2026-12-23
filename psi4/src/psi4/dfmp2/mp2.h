@@ -167,16 +167,15 @@ class RDFMP2 : public DFMP2 {
 
     // Manage the full gradient: RI-fitted correlation terms, z-vector, JK-fitted separable terms, one-electron terms
     void form_gradient_cuest();
-    // Amplitudes over pairs of occupied blocks, as in form_Pab: the energy and P_ab (Aikens 178). Each occupied block
-    // of gamma3 is finished here and used at once: W_I_ij, W_I_ab, half_W_I_ai (Aikens 181, 182, 183) and the RI
-    // derivative (Aikens 171), accumulated into G_ri
+    // Amplitudes over pairs of occupied tiles, as in form_Pab: the energy and P_ab (Aikens 178). gamma3 is held for
+    // one occupied block at a time, as wide as memory allows and independent of the tile width, and each block is
+    // used at once: W_I_ij, W_I_ab, half_W_I_ai (Aikens 181, 182, 183), the B_vv term of half_L_ai_NS (Aikens 159,
+    // B_vv streamed in chunks of virtuals) and the RI derivative (Aikens 171), accumulated into G_ri
     void form_Pab_cuest(cuESTMOInts& ri_ints, const double* d_C, const double* B_oo, const double* B_ov,
                         const double* d_eps, double* P_ab, double* W_I_ij, double* W_I_ab, double* half_W_I_ai,
-                        double* G_ri);
-    // Amplitudes again, over pairs of virtual blocks, as in form_Pij: P_ij (Aikens 177). gamma3 is rebuilt one
-    // virtual block at a time for the B_vv term of half_L_ai_NS (Aikens 159), with B_vv formed one block at a time
-    void form_Pij_cuest(cuESTMOInts& ri_ints, const double* d_C, const double* B_ov, const double* d_eps,
-                        double* P_ij, double* half_L_ai_NS);
+                        double* half_L_ai_NS, double* G_ri);
+    // Amplitudes again, over pairs of virtual blocks, as in form_Pij: P_ij (Aikens 177)
+    void form_Pij_cuest(const double* B_ov, const double* d_eps, double* P_ij);
     // veff = J(P) - 1/2 K(P) in the AO basis for an MO density, symmetrized first and factored as in form_Z
     void form_veff_cuest(std::shared_ptr<cuESTMOInts> jk_ints, const double* d_C, const double* P_mo, double* veff);
     // out[a,i] = 2 [C_vir veff(P_mo) C_occ^T]_ai, the occupied-virtual Fock response (Aikens 158)
