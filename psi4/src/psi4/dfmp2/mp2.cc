@@ -1729,7 +1729,7 @@ void RDFMP2::form_gradient_cuest() {
     double* G_jk = nullptr;
     CHECK_CUDA(cudaMalloc((void**) &G_jk, sizeof(double) * (size_t)natom * 3));
 
-    // eq. (190), (204) through the SCF J/K derivative, without the naux * nmo^2 MO integrals
+    // eq. (190), (204): exchange from occupied x all MO integrals and their derivative, Coulomb from the J derivative
     timer_on("DFMP2 cuEST JK Deriv Ints");
 
     form_separable_gradient_cuest(mo_ints_jk, d_C, P_mo, G_jk);
@@ -2359,22 +2359,23 @@ void RDFMP2::form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints,
     // The separable and reference TPDMs (Aikens 190, 204) combine to
     //     Gamma = P1_mn P2_ls - 1/2 P1_ml P2_ns,   P1 = P + 1/2 P_SCF,   P2 = P_SCF,
     // so their gradient is T = J^x[P1, P2] - 1/2 K^x[P1, P2], with
-    //     J^x[X, Y] = sum X_mn (mn|ls)^x Y_ls,   K^x[X, Y] = sum X_mn (ml|ns)^x Y_ls.
-    // cuestDFSymmetricDerivativeCompute only takes a density with itself, J^x[D, D] and K^x[D(n), D(n)] for
-    // D(n) = L(n)^T L(n), so the cross terms are rewritten with
-    //     J^x[X, Y] = 1/4 (J^x[X + Y] - J^x[X - Y]),   K^x[X, Y] = 1/2 (K^x[X + Y] - K^x[X] - K^x[Y]).
-    // P2 = L_occ^T L_occ with L_occ = sqrt(2) C_occ. P1 is indefinite, so it is split by the sign of its eigenvalues,
-    // P1 = L_pos^T L_pos - L_neg^T L_neg, and the K^x[P2] terms cancel between the two halves:
-    //     T = 1/4 J^x[P1 + P2] - 1/4 (K^x[P1_pos + P2] + K^x[P1_neg])
-    //       - 1/4 J^x[P1 - P2] + 1/4 (K^x[P1_pos] + K^x[P1_neg + P2]),
-    // where stacking the rows of two factors, [L_X; L_Y], factors X + Y. One call takes one exchange scale for all of
-    // its blocks, so the exchange terms are grouped by sign into two calls.
-    // Nothing of size naux * nmo^2 is formed: the two calls work from the DF plan's cached integrals.
+    //     J^x[X, Y] = sum X_mn (mn|ls)^x Y_ls,   K^x[X, Y] = sum X_ml (mn|ls)^x Y_ns.
+    //
+    // K: with (mn|ls)^x = sum_A [(A|mn)^x (A|ls) + (A|mn) (A|ls)^x], the two terms are equal (swap (m,l) <-> (n,s);
+    // P1 and P2 are symmetric), and P2_ns = 2 sum_i C_ni C_si, so
+    //     K^x[P1, P2] = 4 sum_A sum_i sum_pq P1_pq (A|pi)^x (A|qi)      (MO basis)
+    //                 = -2 sum_A sum_iq (A|iq)^x g(A|iq),   g(A|iq) = -sum_p (A|ip) P1_pq.
+    // g is compute_3c_ints with left C_occ and right R = -P1 C, and compute_3c_derivative returns
+    // 2 sum_A sum_iq (A|iq)^x g(A|iq) = -1/2 K^x[P1, P2] directly. Only occupied x all pairs are formed, blocked
+    // over the occupied index, and P1 is never factored.
+    // J: the symmetric derivative routine with no exchange blocks only takes a density with itself, so
+    //     J^x[P1, P2] = 1/4 (J^x[P1 + P2] - J^x[P1 - P2]),
+    // two Coulomb-only calls on the same plan; neither forms MO integrals.
     int nocc = Cfocc_->colspi()[0] + Caocc_->colspi()[0];
     int nmo = nocc + Cavir_->colspi()[0] + Cfvir_->colspi()[0];
     int nao = basisset_->nbf();
     int natom = molecule_->natom();
-    double tolerance = options_.get_double("DFMP2_P_TOLERANCE");
+    size_t naux = get_basisset("DF_BASIS_SCF")->nbf();
 
     // P1 = sym(P) + 1/2 P_SCF in the MO basis, and 1/2 P_SCF is 1 on the occupied diagonal
     double* P1 = nullptr;
@@ -2397,112 +2398,49 @@ void RDFMP2::form_separable_gradient_cuest(std::shared_ptr<cuESTMOInts> jk_ints,
     C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, 2.0, d_C, 0, nao, d_C, 0, nao, 1.0, D_plus, nao);
     C_DGEMM_CUBLAS(cublas_handle, true, false, nao, nao, nocc, -2.0, d_C, 0, nao, d_C, 0, nao, 1.0, D_minus, nao);
 
-    // P1 = V diag(lambda) V^T, overwriting P1 with the eigenvectors (as in form_veff_cuest)
-    double* evals = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &evals, sizeof(double) * nmo));
-    int* info = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &info, sizeof(int)));
-    int lwork = 0;
-    if (cusolverDnDsyevd_bufferSize(cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, nmo, P1, nmo,
-                                    evals, &lwork) != CUSOLVER_STATUS_SUCCESS) {
-        throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd_bufferSize failed.");
-    }
-    double* work = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &work, sizeof(double) * lwork));
-    if (cusolverDnDsyevd(cusolver_handle, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, nmo, P1, nmo, evals, work,
-                         lwork, info) != CUSOLVER_STATUS_SUCCESS) {
-        throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd failed.");
-    }
-    int info_h = 0;
-    CHECK_CUDA(cudaMemcpy(&info_h, info, sizeof(int), cudaMemcpyDeviceToHost));
-    if (info_h != 0) {
-        throw PSIEXCEPTION("DFMP2: cusolverDnDsyevd did not converge.");
-    }
-    CHECK_CUDA(cudaFree(info));
-    CHECK_CUDA(cudaFree(work));
-
-    // Ascending eigenvalues: kept negatives are [0, lo), discarded (|lambda| < tolerance) [lo, hi), kept positives
-    // [hi, nmo). Row k of P1 is v_k (see form_veff_cuest), so the factor rows are sqrt|lambda_k| v_k^T C.
-    std::vector<double> evals_h(nmo);
-    CHECK_CUDA(cudaMemcpy(evals_h.data(), evals, sizeof(double) * nmo, cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaFree(evals));
-    int lo = 0;
-    while (lo < nmo && evals_h[lo] < 0.0 && std::fabs(evals_h[lo]) >= tolerance) lo++;
-    int hi = lo;
-    while (hi < nmo && std::fabs(evals_h[hi]) < tolerance) hi++;
-    int nneg = lo;
-    int npos = nmo - hi;
-
-    std::vector<double> sqrt_abs(nmo);
-    for (int k = 0; k < nmo; k++) sqrt_abs[k] = std::sqrt(std::fabs(evals_h[k]));
-    double* d_sqrt_abs = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &d_sqrt_abs, sizeof(double) * nmo));
-    CHECK_CUDA(cudaMemcpy(d_sqrt_abs, sqrt_abs.data(), sizeof(double) * nmo, cudaMemcpyHostToDevice));
-
-    // L_pos, L_neg, L_occ as rows [n, nao]
-    size_t nfac = (size_t)npos + nneg + nocc;
-    double* L = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &L, sizeof(double) * nfac * nao));
-    double* L_pos = L;
-    double* L_neg = L_pos + (size_t)npos * nao;
-    double* L_occ = L_neg + (size_t)nneg * nao;
-    if (npos > 0) {
-        C_DGEMM_CUBLAS(cublas_handle, false, false, npos, nao, nmo, 1.0, P1, hi * nmo, nmo, d_C, 0, nao, 0.0,
-                       L_pos, nao);
-        scale_rows(npos, nao, d_sqrt_abs + hi, L_pos, stream_handle);
-    }
-    if (nneg > 0) {
-        C_DGEMM_CUBLAS(cublas_handle, false, false, nneg, nao, nmo, 1.0, P1, 0, nmo, d_C, 0, nao, 0.0, L_neg, nao);
-        scale_rows(nneg, nao, d_sqrt_abs, L_neg, stream_handle);
-    }
-    CHECK_CUDA(cudaMemcpy(L_occ, d_C, sizeof(double) * (size_t)nocc * nao, cudaMemcpyDeviceToDevice));
-    C_DSCAL_CUBLAS(cublas_handle, nocc * nao, std::sqrt(2.0), L_occ, 1);
-
+    // R = -P1 C, rows [nmo, nao]: row q is -sum_p P1_qp C_p
+    double* R = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &R, sizeof(double) * (size_t)nmo * nao));
+    C_DGEMM_CUBLAS(cublas_handle, false, false, nmo, nao, nmo, -1.0, P1, 0, nmo, d_C, 0, nao, 0.0, R, nao);
     CHECK_CUDA(cudaFree(P1));
-    CHECK_CUDA(cudaFree(d_sqrt_abs));
 
-    // Call 1 blocks [L_pos; L_occ], [L_neg]. Call 2 blocks [L_pos], [L_neg; L_occ], which is L as stored.
-    double* L1 = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &L1, sizeof(double) * nfac * nao));
-    CHECK_CUDA(cudaMemcpy(L1, L_pos, sizeof(double) * (size_t)npos * nao, cudaMemcpyDeviceToDevice));
-    CHECK_CUDA(cudaMemcpy(L1 + (size_t)npos * nao, L_occ, sizeof(double) * (size_t)nocc * nao,
-                          cudaMemcpyDeviceToDevice));
-    CHECK_CUDA(cudaMemcpy(L1 + (size_t)(npos + nocc) * nao, L_neg, sizeof(double) * (size_t)nneg * nao,
-                          cudaMemcpyDeviceToDevice));
+    CHECK_CUDA(cudaMemset(G, 0, sizeof(double) * (size_t)natom * 3));
+    double* G_block = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &G_block, sizeof(double) * (size_t)natom * 3));
 
-    // cuEST rejects empty blocks, and an empty factor contributes nothing
-    std::vector<uint64_t> blocks1 = {(uint64_t)(npos + nocc)};
-    if (nneg > 0) blocks1.push_back((uint64_t)nneg);
-    std::vector<uint64_t> blocks2;
-    if (npos > 0) blocks2.push_back((uint64_t)npos);
-    blocks2.push_back((uint64_t)(nneg + nocc));
+    // -1/2 K^x[P1, P2], blocked over the occupied orbitals; g holds naux * ni * nmo doubles
+    int max_i = device_block_size(nocc, 0.0, (double)naux * nmo, "separable exchange", [&](int w) {
+        return std::max(jk_ints->query_3c_ints({(uint64_t)w}, {(uint64_t)nmo}),
+                        jk_ints->query_3c_derivative({(uint64_t)w}, {(uint64_t)nmo}));
+    });
+    outfile->Printf("    Separable exchange: %d occupied per block (%d blocks)\n", max_i, (nocc + max_i - 1) / max_i);
+    double* g = nullptr;
+    CHECK_CUDA(cudaMalloc((void**) &g, sizeof(double) * naux * max_i * nmo));
+    for (int istart = 0; istart < nocc; istart += max_i) {
+        int ni = std::min(max_i, nocc - istart);
+        const double* C_i = d_C + (size_t)istart * nao;
+        jk_ints->compute_3c_ints({(uint64_t)ni}, {(uint64_t)nmo}, C_i, R, g);
+        jk_ints->compute_3c_derivative({(uint64_t)ni}, {(uint64_t)nmo}, C_i, d_C, g, G_block);
+        C_DAXPY_CUBLAS(cublas_handle, natom * 3, 1.0, G_block, 1, G, 1);
+    }
+    CHECK_CUDA(cudaFree(g));
+    CHECK_CUDA(cudaFree(R));
 
-    double* G1 = nullptr;
-    CHECK_CUDA(cudaMalloc((void**) &G1, sizeof(double) * (size_t)natom * 3));
+    // J^x[P1, P2] on a Coulomb-only, integral-direct plan, built after g and R are freed. cuEST rejects a call with
+    // no coefficient blocks on a plan with a nonzero exchange fraction (CUEST_STATUS_INVALID_ARGUMENT), and the JK
+    // plan has fraction 1. The memory policy only matters for a nonzero exchange fraction; the default is passed.
+    {
+        cuESTMOInts j_ints(basisset_, get_basisset("DF_BASIS_SCF"), options_, true, true);
+        const std::vector<uint64_t> no_blocks;
+        j_ints.compute_jk_derivative(0.25, D_plus, 0.0, no_blocks, nullptr,
+                                     CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_DEVICECACHE, G_block);
+        C_DAXPY_CUBLAS(cublas_handle, natom * 3, 1.0, G_block, 1, G, 1);
+        j_ints.compute_jk_derivative(-0.25, D_minus, 0.0, no_blocks, nullptr,
+                                     CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_DEVICECACHE, G_block);
+        C_DAXPY_CUBLAS(cublas_handle, natom * 3, 1.0, G_block, 1, G, 1);
+    }
 
-    // Call 1 must leave the plan usable for call 2. DEVICECACHE does so and is fast but caches intermediates on the
-    // GPU; RECOMPUTE avoids that allocation but restores the plan at significant cost. Use DEVICECACHE when its
-    // workspace fits in 90% of the free device memory (as in device_block_size), else RECOMPUTE.
-    // OVERWRITE avoids extra allocations but leaves the plan unusable, so it is only for call 2, the last use of the
-    // JK plan.
-    auto policy1 = CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_DEVICECACHE;
-    size_t ws_cache = jk_ints->query_jk_derivative(0.25, -0.25, blocks1, policy1);
-    size_t free_bytes = 0, total_bytes = 0;
-    CHECK_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
-    size_t usable = (size_t)(0.9 * free_bytes);
-    if (ws_cache > usable) policy1 = CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_RECOMPUTE;
-    outfile->Printf("    Separable gradient, first call: %s (DEVICECACHE needs %.3f GiB, %.3f GiB usable)\n",
-                    policy1 == CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_DEVICECACHE ? "DEVICECACHE" : "RECOMPUTE",
-                    ws_cache / cuest_common::bytes_per_gib, usable / cuest_common::bytes_per_gib);
-
-    jk_ints->compute_jk_derivative(0.25, D_plus, -0.25, blocks1, L1, policy1, G1);
-    jk_ints->compute_jk_derivative(-0.25, D_minus, 0.25, blocks2, L,
-                                   CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_OVERWRITE, G);
-    C_DAXPY_CUBLAS(cublas_handle, natom * 3, 1.0, G1, 1, G, 1);
-
-    CHECK_CUDA(cudaFree(G1));
-    CHECK_CUDA(cudaFree(L1));
-    CHECK_CUDA(cudaFree(L));
+    CHECK_CUDA(cudaFree(G_block));
     CHECK_CUDA(cudaFree(D_plus));
     CHECK_CUDA(cudaFree(D_minus));
 }
@@ -2572,18 +2510,13 @@ void RDFMP2::check_gradient_memory_cuest(const cuESTMOInts& ints, bool jk) {
 
         if (!options_.get_bool("ONEPDM")) {
             // form_separable_gradient_cuest. Live: the seven AO matrices left once veff is released, P_mo and
-            // scratch_mo, then D_plus, D_minus, the factors L and L1 (nfac rows each) and G1. The eigensolve before the
-            // calls needs less. With DFMP2_P_TOLERANCE = 0 (default) no eigenvalue is dropped, so
-            // nfac = npos + nneg + nocc = nmo + nocc; the split into npos / nneg is not known before the eigensolve,
-            // so the blocks are sized as if nneg = 0. Calls as in form_separable_gradient_cuest; call 1 is sized with
-            // RECOMPUTE, the least it can run with (it uses DEVICECACHE instead when that fits).
-            size_t nfac = nmo + nocc;
-            size_t live = d * (7 * nao * nao + 2 * nmo * nmo + 2 * nao * nao + 2 * nfac * nao + 3 * natom);
-            size_t call1 = ints.query_jk_derivative(0.25, -0.25, {nmo + nocc},
-                                                    CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_RECOMPUTE);
-            size_t call2 = ints.query_jk_derivative(-0.25, 0.25, {nmo, nocc},
-                                                    CUEST_DFSYMMETRICDERIVATIVECOMPUTE_MEMORY_POLICY_OVERWRITE);
-            steps.push_back({"Separable gradient", live + std::max(call1, call2)});
+            // scratch_mo, then P1, D_plus, D_minus, R and G_block. Exchange, at block width 1: g plus the larger of the
+            // transform's and the derivative's workspace. The Coulomb part runs after g and R are freed, on its own
+            // integral-direct plan that does not exist yet, so its plan and workspace are not counted here.
+            size_t naux = get_basisset("DF_BASIS_SCF")->nbf();
+            size_t live = d * (7 * nao * nao + 3 * nmo * nmo + 2 * nao * nao + nmo * nao + 3 * natom);
+            size_t exch = d * naux * nmo + std::max(ints.query_3c_ints({1}, {nmo}), ints.query_3c_derivative({1}, {nmo}));
+            steps.push_back({"Separable gradient", live + exch});
         }
     }
 

@@ -63,6 +63,7 @@ class cuESTMOInts {
     double pq_threshold_;
     double fitting_condition_;
     int32_t integral_direct_;
+    bool coulomb_only_;
 
     cuestAOBasis_t cuest_primary_basis_ = nullptr;
     cuestAOBasis_t cuest_auxiliary_basis_ = nullptr;
@@ -82,8 +83,10 @@ class cuESTMOInts {
    public:
     /// integral_direct: build the DF plan without cached 3-index integrals. Such a plan cannot do exchange
     /// (compute_K_nonsymmetric returns CUEST_STATUS_INVALID_PLAN), so a plan used for J/K builds must not set it.
+    /// coulomb_only: set the plan's exchange fractions (HF and LRC) to 0. compute_jk_derivative then accepts no
+    /// coefficient blocks; a plan with a nonzero fraction rejects that (CUEST_STATUS_INVALID_ARGUMENT).
     cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
-                bool integral_direct);
+                bool integral_direct, bool coulomb_only = false);
     ~cuESTMOInts();
 
     cuESTMOInts(const cuESTMOInts&) = delete;

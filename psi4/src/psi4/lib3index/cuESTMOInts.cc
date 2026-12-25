@@ -47,12 +47,13 @@
 namespace psi {
 
 cuESTMOInts::cuESTMOInts(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options,
-                         bool integral_direct)
+                         bool integral_direct, bool coulomb_only)
     : primary_(primary), 
       auxiliary_(auxiliary), 
       pq_threshold_(1.0E-14), 
       fitting_condition_(1.0E-12),
-      integral_direct_(integral_direct)
+      integral_direct_(integral_direct),
+      coulomb_only_(coulomb_only)
 {
     if (!primary_ || !auxiliary_) {
         throw PSIEXCEPTION("cuESTMOInts: primary and auxiliary basis sets must be non-null.");
@@ -161,6 +162,22 @@ void cuESTMOInts::common_init() {
         CUEST_DFINTPLAN_PARAMETERS_FITTING_CUTOFF,
         &fitting_condition_,
         sizeof(double)));
+
+    if (coulomb_only_) {
+        double zero = 0.0;
+        CHECK_CUEST(cuestParametersConfigure(
+            CUEST_DFINTPLAN_PARAMETERS,
+            dfint_params,
+            CUEST_DFINTPLAN_PARAMETERS_EXCHANGE_FRACTION,
+            &zero,
+            sizeof(double)));
+        CHECK_CUEST(cuestParametersConfigure(
+            CUEST_DFINTPLAN_PARAMETERS,
+            dfint_params,
+            CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_FRACTION,
+            &zero,
+            sizeof(double)));
+    }
 
     int32_t integral_direct = integral_direct_;
     CHECK_CUEST(cuestParametersConfigure(
@@ -332,12 +349,15 @@ cuestWorkspaceDescriptor_t jk_derivative_workspace(cuestDFIntPlan_t plan,
     CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
         cuest_handle, plan, params, variableBufferSize, &combined,
         density_scale, d_D, coefficient_scale, num_matrices, nvec.data(), d_L, d_grad));
-    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
-        cuest_handle, plan, params, variableBufferSize, &coulomb,
-        density_scale, d_D, 0.0, num_matrices, nvec.data(), d_L, d_grad));
-    CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
-        cuest_handle, plan, params, variableBufferSize, &exchange,
-        0.0, d_D, coefficient_scale, num_matrices, nvec.data(), d_L, d_grad));
+    // the J-only and K-only parts, unless the call is already one of them
+    if (density_scale != 0.0 && coefficient_scale != 0.0) {
+        CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
+            cuest_handle, plan, params, variableBufferSize, &coulomb,
+            density_scale, d_D, 0.0, num_matrices, nvec.data(), d_L, d_grad));
+        CHECK_CUEST(cuestDFSymmetricDerivativeComputeWorkspaceQuery(
+            cuest_handle, plan, params, variableBufferSize, &exchange,
+            0.0, d_D, coefficient_scale, num_matrices, nvec.data(), d_L, d_grad));
+    }
     cuestWorkspaceDescriptor_t workspace = combined;
     workspace.hostBufferSizeInBytes =
         std::max(combined.hostBufferSizeInBytes, coulomb.hostBufferSizeInBytes + exchange.hostBufferSizeInBytes);
